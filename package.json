@@ -3,8 +3,8 @@
   "version": "1.0.0",
   "scripts": {
     "dev": "wrangler dev --local --test-scheduled",
-    "migrate": "wrangler d1 migrations apply painel --remote",
-    "deploy": "wrangler d1 migrations apply painel --remote && wrangler deploy",
+    "migrate": "wrangler d1 migrations apply letalfy --remote",
+    "deploy": "wrangler d1 migrations apply letalfy --remote && wrangler deploy",
     "test": "bash test/smoke.sh"
   },
   "devDependencies": {

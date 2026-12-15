@@ -5,7 +5,7 @@ workers_dev = true
 
 [[d1_databases]]
 binding = "DB"
-database_name = "painel"
+database_name = "letalfy"
 database_id = "1fd2b234-570f-4cfb-a243-d6a6146d1e4c"
 migrations_dir = "migrations"
 

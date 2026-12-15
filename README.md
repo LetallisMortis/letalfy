@@ -30,6 +30,6 @@ Painel próprio de vendas e anúncios do Meta. Cloudflare Worker + D1 (plano gr�
 ## Testar localmente
 ```
 printf 'PANEL_KEY=teste-painel\nINGEST_KEY=teste-ingest\nMETA_MOCK=1\nCAPI_TOKENS={}\n' > .dev.vars
-npx wrangler d1 migrations apply painel --local
+npx wrangler d1 migrations apply letalfy --local
 npm run dev        # em outro terminal: npm test
 ```
