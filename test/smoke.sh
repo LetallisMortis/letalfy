@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Teste local: npx wrangler dev --local --test-scheduled (com .dev.vars de teste) e depois: bash test/smoke.sh
+set -u
+B=${B:-http://localhost:8787}
+UA="Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148"
+CK=$(mktemp)
+post() { curl -s -X POST "$B/api/orders?k=teste-ingest" -H 'content-type: application/json' -d "$1"; echo; }
+check() { if [[ "$2" == *"$3"* ]]; then echo "OK   $1"; else echo "FALHOU $1 -> $2"; fi; }
+
+check "sem cookie dá 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/)" 404
+check "chave errada dá 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/entrar?k=x")" 404
+check "entrar" "$(curl -s -c $CK -o /dev/null -w '%{http_code}' "$B/entrar?k=teste-painel")" 302
+check "cadastrar oferta" "$(curl -s -b $CK -o /dev/null -w '%{http_code}' -H "Origin: $B" -X POST $B/ofertas \
+  --data-urlencode "name=Cobre-leito" --data-urlencode "product_keywords=kit cobre leito,kit-,upsell-" \
+  --data-urlencode "campaign_keywords=cobre" --data-urlencode "main_keywords=kit cobre leito")" 303
+check "script t.js" "$(curl -s $B/t.js | head -c 40)" "function"
+
+AD="Criativo%201%7C120200000002001"; CAMP="TESTE%201%7C120200000009001"; SET="Conjunto%20A%7C120200000001001"
+check "visita do anúncio" "$(curl -s -o /dev/null -w '%{http_code}' -A "$UA" -X POST $B/api/ev \
+  -d "{\"n\":\"PageView\",\"eid\":\"pv_1\",\"vid\":\"visitorAAA111\",\"u\":\"https://loja.test/?utm_source=FB&utm_campaign=$CAMP&utm_medium=$SET&utm_content=$AD&fbclid=ABCfbclid\",\"r\":\"https://l.instagram.com/\",\"fbp\":\"fb.1.1.999\",\"fbc\":\"fb.1.1700000000.ABCfbclid\"}")" 204
+check "robô fica fora" "$(curl -s -o /dev/null -w '%{http_code}' -A "facebookexternalhit/1.1" -X POST $B/api/ev -d '{"n":"PageView","eid":"pv_2","vid":"visitorBOT222","u":"https://loja.test/"}')" 204
+
+ORD='{"orderId":"bm_1","platform":"BellaMaison","paymentMethod":"pix","status":"%s","createdAt":"2026-12-15 20:00:00","customer":{"name":"Ana","email":"Ana@x.com","phone":"(11) 99999-0000","document":"12345678900"},"products":[{"id":"kit-queen-cereja","name":"Kit Cobre Leito Queen","quantity":1,"priceInCents":5789},{"id":"bump-fronhas","name":"Fronhas","quantity":1,"priceInCents":1890}],"trackingParameters":{},"commission":{"totalPriceInCents":7679,"gatewayFeeInCents":%s,"userCommissionInCents":%s},"fbc":"fb.1.1700000000.ABCfbclid"}'
+check "pedido sem UTM recuperado pela visita" "$(post "$(printf "$ORD" waiting_payment 0 7679)")" '"attribution":"visit"'
+check "aviso repetido ignorado" "$(post "$(printf "$ORD" waiting_payment 0 7679)")" duplicate
+check "pedido pago mantém a origem da visita" "$(post "$(printf "$ORD" paid 300 7379)")" '"status":"approved","attribution":"visit"'
+check "pendente atrasado não desfaz pago" "$(post "$(printf "$ORD" waiting_payment 1 7678)")" older_status
+check "upsell herda origem pelo e-mail" "$(post '{"orderId":"bm_up1","platform":"BellaMaison","paymentMethod":"pix","status":"paid","createdAt":"2026-12-15 20:05:00","customer":{"email":"ana@x.com"},"products":[{"id":"upsell-travesseiros","name":"4 travesseiros + 4 fronhas","quantity":1,"priceInCents":3990}],"trackingParameters":{},"commission":{"totalPriceInCents":3990}}')" '"attribution":"inherited"'
+check "webhook com chave errada dá 404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$B/api/orders?k=nope" -d '{}')" 404
+check "cron" "$(curl -s -o /dev/null -w '%{http_code}' "$B/__scheduled?cron=*/15+*+*+*+*")" 200
+sleep 2
+check "página de status" "$(curl -s -b $CK $B/)" "Cobre-leito"
+rm -f "$CK"

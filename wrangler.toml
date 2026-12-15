@@ -1,0 +1,21 @@
+name = "letalfy"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "painel"
+database_id = "1fd2b234-570f-4cfb-a243-d6a6146d1e4c"
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+# Sem segredos aqui. Segredos (cadastre no painel da Cloudflare → Worker → Settings → Variables and Secrets):
+#   PANEL_KEY       chave para entrar no painel
+#   INGEST_KEY      chave dos webhooks (?k=...)
+#   META_TOKEN      token do Meta com ads_read e ads_management
+#   CAPI_TOKENS     JSON {"<pixel_id>": "<token da API de Conversões>"}
+TZ_OFFSET_MIN = "-180"

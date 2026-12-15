@@ -1,0 +1,165 @@
+import { localDate, nowIso, setHealth } from "./util.js";
+
+const G = "https://graph.facebook.com/v21.0";
+const IC = ["offsite_conversion.fb_pixel_initiate_checkout", "omni_initiated_checkout", "initiate_checkout"];
+const PUR = ["offsite_conversion.fb_pixel_purchase", "omni_purchase", "purchase"];
+
+function act(actions, types) {
+  if (!Array.isArray(actions)) return 0;
+  let best = 0; // tipos equivalentes: usa o maior para não somar em dobro
+  for (const t of types) { const a = actions.find((x) => x.action_type === t); if (a) best = Math.max(best, Number(a.value) || 0); }
+  return Math.round(best);
+}
+
+async function gget(env, path, params = {}) {
+  if (env.META_MOCK === "1") return mockGraph(path, params);
+  const u = new URL(path.startsWith("http") ? path : G + path);
+  for (const [k, v] of Object.entries(params)) u.searchParams.set(k, typeof v === "string" ? v : JSON.stringify(v));
+  if (!path.startsWith("http")) u.searchParams.set("access_token", env.META_TOKEN);
+  const res = await fetch(u, { headers: { accept: "application/json" } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(`Meta ${res.status}: ${data.error?.message || "erro"}`.slice(0, 300));
+  return data;
+}
+
+async function gall(env, path, params) {
+  const out = [];
+  let page = await gget(env, path, params);
+  for (let i = 0; i < 50; i++) {
+    out.push(...(page.data || []));
+    if (!page.paging?.next) break;
+    page = await gget(env, page.paging.next);
+  }
+  return out;
+}
+
+async function usdRate(env) {
+  const r = await env.DB.prepare("SELECT rate FROM fx WHERE pair='USDBRL'").first();
+  return r?.rate || null;
+}
+
+export async function syncMeta(env, { days = 3 } = {}) {
+  if (!env.META_TOKEN && env.META_MOCK !== "1") { await setHealth(env, "meta_sync", false, "META_TOKEN não cadastrado"); return { skipped: true }; }
+  try {
+    const wanted = (await env.DB.prepare("SELECT value FROM settings WHERE key='meta_accounts'").first())?.value;
+    let accounts = await gall(env, "/me/adaccounts", { fields: "account_id,name,currency,account_status", limit: "200" });
+    if (wanted) { const set = new Set(wanted.split(",").map((s) => s.trim().replace(/^act_/, ""))); accounts = accounts.filter((a) => set.has(String(a.account_id))); }
+    const any = await env.DB.prepare("SELECT 1 FROM meta_insights LIMIT 1").first();
+    const span = any ? days : 30;
+    const until = localDate(new Date(), Number(env.TZ_OFFSET_MIN || -180));
+    const since = localDate(new Date(Date.now() - (span - 1) * 86400000), Number(env.TZ_OFFSET_MIN || -180));
+    const usd = await usdRate(env);
+    let rows = 0;
+
+    for (const acc of accounts) {
+      const id = `act_${acc.account_id}`;
+      const toBrl = (v) => acc.currency === "BRL" ? v : acc.currency === "USD" && usd ? v * usd : v;
+      const ins = await gall(env, `/${id}/insights`, {
+        level: "ad", time_increment: "1", time_range: { since, until }, limit: "500",
+        fields: "ad_id,adset_id,campaign_id,spend,impressions,inline_link_clicks,actions",
+      });
+      const stmts = ins.map((r) => env.DB.prepare(
+        `INSERT INTO meta_insights (date, ad_id, account_id, campaign_id, adset_id, spend_cents, spend_raw, currency, impressions, link_clicks, lpv, ic, purchases, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+         ON CONFLICT(date, ad_id) DO UPDATE SET spend_cents=?6, spend_raw=?7, currency=?8, impressions=?9, link_clicks=?10, lpv=?11, ic=?12, purchases=?13, updated_at=?14`,
+      ).bind(
+        r.date_start, r.ad_id, acc.account_id, r.campaign_id, r.adset_id,
+        Math.round(toBrl(Number(r.spend) || 0) * 100), Number(r.spend) || 0, acc.currency,
+        Number(r.impressions) || 0, Number(r.inline_link_clicks) || 0,
+        act(r.actions, ["landing_page_view"]), act(r.actions, IC), act(r.actions, PUR), nowIso(),
+      ));
+      for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+      rows += ins.length;
+
+      // Nomes, status, orçamento e miniatura
+      const camps = await gall(env, `/${id}/campaigns`, { fields: "id,name,status,effective_status,daily_budget", limit: "500" });
+      const sets = await gall(env, `/${id}/adsets`, { fields: "id,name,campaign_id,status,effective_status,daily_budget", limit: "500" });
+      const ads = await gall(env, `/${id}/ads`, { fields: "id,name,adset_id,campaign_id,status,effective_status,creative{id,thumbnail_url}", limit: "500" });
+      const up = (e, level) => env.DB.prepare(
+        `INSERT INTO meta_entities (id, level, account_id, campaign_id, adset_id, name, status, effective_status, daily_budget_cents, thumb, creative_id, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+         ON CONFLICT(id) DO UPDATE SET name=?6, status=?7, effective_status=?8, daily_budget_cents=?9, thumb=COALESCE(?10, thumb), creative_id=COALESCE(?11, creative_id), updated_at=?12`,
+      ).bind(
+        e.id, level, acc.account_id, e.campaign_id || (level === "campaign" ? e.id : null), e.adset_id || (level === "adset" ? e.id : null),
+        e.name, e.status, e.effective_status, e.daily_budget != null ? Math.round(toBrl(Number(e.daily_budget))) : null,
+        e.creative?.thumbnail_url || null, e.creative?.id || null, nowIso(),
+      );
+      const ent = [...camps.map((e) => up(e, "campaign")), ...sets.map((e) => up(e, "adset")), ...ads.map((e) => up(e, "ad"))];
+      for (let i = 0; i < ent.length; i += 50) await env.DB.batch(ent.slice(i, i + 50));
+    }
+    await setHealth(env, "meta_sync", true, `${accounts.length} conta(s), ${rows} linhas, ${since}→${until}`);
+    return { accounts: accounts.length, rows };
+  } catch (e) {
+    await setHealth(env, "meta_sync", false, String(e.message || e));
+    return { error: String(e.message || e) };
+  }
+}
+
+/** Cotação do dólar: Yahoo BRL=X → PTAX do Banco Central → AwesomeAPI. */
+export async function syncFx(env) {
+  if (env.META_MOCK === "1") {
+    await env.DB.prepare("INSERT INTO fx(pair, rate, source, at) VALUES ('USDBRL', 5.42, 'simulado', ?) ON CONFLICT(pair) DO UPDATE SET rate=5.42, source='simulado', at=excluded.at").bind(nowIso()).run();
+    await setHealth(env, "fx", true, "5.4200 (simulado)");
+    return;
+  }
+  const tries = [
+    ["Yahoo", async () => {
+      const r = await fetch("https://query1.finance.yahoo.com/v8/finance/chart/BRL=X?interval=1d&range=1d", { headers: { "user-agent": "Mozilla/5.0" } });
+      return (await r.json())?.chart?.result?.[0]?.meta?.regularMarketPrice;
+    }],
+    ["PTAX Banco Central", async () => {
+      for (let back = 0; back < 6; back++) {
+        const d = new Date(Date.now() - back * 86400000);
+        const s = `${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}-${d.getUTCFullYear()}`;
+        const r = await fetch(`https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata/CotacaoDolarDia(dataCotacao=@d)?@d='${s}'&$format=json`);
+        const v = (await r.json())?.value?.at(-1)?.cotacaoVenda;
+        if (v) return v;
+      }
+      return null;
+    }],
+    ["AwesomeAPI", async () => Number((await (await fetch("https://economia.awesomeapi.com.br/json/last/USD-BRL")).json())?.USDBRL?.bid)],
+  ];
+  for (const [source, fn] of tries) {
+    try {
+      const rate = Number(await fn());
+      if (rate > 1 && rate < 20) {
+        await env.DB.prepare("INSERT INTO fx(pair, rate, source, at) VALUES ('USDBRL', ?1, ?2, ?3) ON CONFLICT(pair) DO UPDATE SET rate=?1, source=?2, at=?3")
+          .bind(rate, source, nowIso()).run();
+        await setHealth(env, "fx", true, `${rate.toFixed(4)} (${source})`);
+        return;
+      }
+    } catch { /* tenta a próxima fonte */ }
+  }
+  await setHealth(env, "fx", false, "nenhuma fonte respondeu");
+}
+
+/** Apaga o que não precisa guardar. */
+export async function purge(env) {
+  await env.DB.batch([
+    env.DB.prepare("UPDATE orders SET name=NULL, phone=NULL WHERE (name IS NOT NULL OR phone IS NOT NULL) AND (status='approved' OR created_at < datetime('now','-7 days'))"),
+    env.DB.prepare("DELETE FROM events WHERE at < datetime('now','-120 days')"),
+    env.DB.prepare("DELETE FROM visits WHERE last_at < datetime('now','-120 days')"),
+    env.DB.prepare("DELETE FROM webhook_seen WHERE at < datetime('now','-30 days')"),
+    env.DB.prepare("DELETE FROM bot_hits WHERE day < date('now','-120 days')"),
+  ]);
+}
+
+// ---------- dados simulados para testar sem o Meta ----------
+function mockGraph(path) {
+  const today = localDate();
+  const ystd = localDate(new Date(Date.now() - 86400000));
+  if (path.startsWith("/me/adaccounts")) return { data: [{ account_id: "111", name: "Conta Teste", currency: "BRL" }] };
+  if (path.endsWith("/insights")) return { data: [
+    { date_start: today, ad_id: "120200000002001", adset_id: "120200000001001", campaign_id: "120200000009001", spend: "42.50", impressions: "3100", inline_link_clicks: "120",
+      actions: [{ action_type: "landing_page_view", value: "90" }, { action_type: "omni_initiated_checkout", value: "14" }, { action_type: "initiate_checkout", value: "14" }, { action_type: "purchase", value: "3" }] },
+    { date_start: ystd, ad_id: "120200000002002", adset_id: "120200000001001", campaign_id: "120200000009001", spend: "30.00", impressions: "2500", inline_link_clicks: "70",
+      actions: [{ action_type: "landing_page_view", value: "50" }] },
+  ] };
+  if (path.endsWith("/campaigns")) return { data: [{ id: "120200000009001", name: "TESTE 1 cobre-leito", status: "ACTIVE", effective_status: "ACTIVE", daily_budget: "3000" }] };
+  if (path.endsWith("/adsets")) return { data: [{ id: "120200000001001", name: "Conjunto A", campaign_id: "120200000009001", status: "ACTIVE", effective_status: "ACTIVE" }] };
+  if (path.endsWith("/ads")) return { data: [
+    { id: "120200000002001", name: "Criativo 1", adset_id: "120200000001001", campaign_id: "120200000009001", status: "ACTIVE", effective_status: "ACTIVE", creative: { id: "c1", thumbnail_url: "https://example.com/t1.jpg" } },
+    { id: "120200000002002", name: "Criativo 2", adset_id: "120200000001001", campaign_id: "120200000009001", status: "PAUSED", effective_status: "PAUSED", creative: { id: "c2" } },
+  ] };
+  return { data: [] };
+}
