@@ -1,7 +1,8 @@
 import { esc, brl, num, pct, mult, page, topbar, delta, spark, kpi, badge, dailyChart, hoursChart, icon } from "./ui.js";
-import { parsePeriod, offerCampaigns, offerFilters, summary, daily, breakdowns, adRows, entities, fatigue, breakevens, verdict, lastChanges } from "./data.js";
+import { parsePeriod, offerCampaigns, offerFilters, summary, daily, breakdowns, adRows, entities, fatigue, breakevens, verdict, lastChanges, conversions } from "./data.js";
+import { suggestions } from "./insights.js";
 
-async function base(env, url) {
+export async function base(env, url) {
   const period = parsePeriod(url);
   const { results: offers } = await env.DB.prepare("SELECT * FROM offers ORDER BY name").all();
   const oid = Number(url.searchParams.get("o")) || null;
@@ -10,44 +11,69 @@ async function base(env, url) {
   return { period, offers, oid, campMap, f };
 }
 
-/** Oferta de cada campanha e lucro real de uma linha (desconta custo do produto e imposto da oferta). */
-function offerTools(offers, campMap) {
+/** Oferta de cada campanha e lucro de uma linha ("net" já vem descontado de taxa, custo e imposto). */
+export function offerTools(offers, campMap) {
   const byId = new Map(offers.map((o) => [o.id, o]));
   const of = (cid) => { for (const [id, set] of campMap) if (set.has(cid)) return byId.get(id) || null; return null; };
-  const profit = (t, o) => (t.net || 0) - Math.round((t.gross || 0) * ((o?.product_cost_pct || 0) + (o?.tax_pct || 0)) / 100) - (t.spend || 0);
+  const profit = (t) => (t.net || 0) - (t.spend || 0);
   return { of, profit };
 }
 
-const METHOD = { pix: "Pix", card: "Cartão", boleto: "Boleto", other: "Outros" };
-const STATUS = { approved: ["Pago", "good"], pending: ["Pendente", "warn"], refused: ["Recusado", "bad"], refunded: ["Reembolsado", "bad"], chargeback: ["Chargeback", "bad"] };
-const ATTR = { direct: "Direto pelo anúncio", inherited: "Herdado (upsell)", visit: "Recuperado pela visita", none: "Sem origem" };
+export const ROLE = { main: ["Principal", "ok"], bump: ["Order bump", "good"], upsell: ["Upsell", "warn"], gift: ["Brinde", ""] };
+export const roleTag = (r) => `<span class="rtag r-${ROLE[r] ? r : "gift"}">${(ROLE[r] || ["?"])[0]}</span>`;
+export const fmtDT = (iso) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+export const METHOD = { pix: "Pix", card: "Cartão", boleto: "Boleto", other: "Outros" };
+export const STATUS = { approved: ["Pago", "good"], pending: ["Pendente", "warn"], refused: ["Recusado", "bad"], refunded: ["Reembolsado", "bad"], chargeback: ["Chargeback", "bad"] };
+export const ATTR = { direct: "Direto pelo anúncio", inherited: "Herdado (upsell)", visit: "Recuperado pela visita", none: "Sem origem" };
 
 // ---------------- Geral ----------------
-export async function geral(req, env, url) {
-  const { period, offers, f, oid, campMap } = await base(env, url);
+/** Sugestões do período (usadas na Geral e na Otimizar). */
+export async function buildSuggestions(env, period, f, offers, campMap, cur) {
   const T = offerTools(offers, campMap);
-  const prev = { from: period.prevFrom, to: period.prevTo };
-  const [cur, old, days, br, ads, ents, bes, recent, pix] = await Promise.all([
-    summary(env, period, f, offers), summary(env, prev, f, offers), daily(env, period, f), breakdowns(env, period, f),
-    adRows(env, period, f), entities(env), breakevens(env, offers),
-    env.DB.prepare(`SELECT id, status, method, gross_cents, created_at, kind, attribution, (SELECT name FROM order_items WHERE order_id=orders.id ORDER BY price_cents DESC LIMIT 1) produto
-      FROM orders WHERE is_test=0 AND ${f.orders} ORDER BY created_at DESC LIMIT 8`).all(),
-    env.DB.prepare(`SELECT id, name, phone, gross_cents, created_at FROM orders WHERE status='pending' AND phone IS NOT NULL AND is_test=0 AND ${f.orders}
-      AND created_at >= datetime('now','-7 days') ORDER BY created_at DESC LIMIT 50`).all(),
+  const [conv, ads, ents, bes, tired, buyers] = await Promise.all([
+    conversions(env, period, f), adRows(env, period, f), entities(env), breakevens(env, offers), fatigue(env, period.today),
+    env.DB.prepare(`SELECT offer_id, COUNT(*) n FROM orders WHERE status='approved' AND is_test=0 AND kind='main' AND date(created_at,'-3 hours') BETWEEN ? AND ? GROUP BY offer_id`).bind(period.from, period.to).all(),
   ]);
+  const offs = offers.map((o) => ({ ...o, _buyers: buyers.results.find((b) => b.offer_id === o.id)?.n || 0 }));
+  return { conv, list: suggestions({ cur, conv, ads, tired, bes, offerOf: T.of, offers: offs, ents }) };
+}
+
+export function suggestionCard(s) {
+  const tone = { bad: "bad", warn: "warn", good: "good" }[s.tone];
+  return `<a class="sug ${tone}" data-nav href="${s.link}"><span class="tag">${esc(s.area)}</span><b>${esc(s.title)}</b><span class="why">${esc(s.why)}</span><span class="todo">${esc(s.todo)}</span></a>`;
+}
+
+export function convCard(conv) {
+  const g = (m) => conv.gateway.find((x) => x.method === m);
+  const row = (label, v, sub) => `<div class="cv"><span class="mut">${label}</span><b>${v == null ? "—" : pct(v, 1)}</b><small class="mut">${sub}</small></div>`;
+  const pix = g("pix"), card = g("card");
+  return `<div class="card"><h3>Conversões</h3><div class="cvgrid">
+    ${row("Pix pago", pix?.rate ?? null, pix ? `${num(pix.ok)} de ${num(pix.n)} gerados` : "sem Pix")}
+    ${row("Cartão aprovado", card?.rate ?? null, card ? `${num(card.ok)} de ${num(card.n)}` : "sem cartão")}
+    ${row("Levam order bump", conv.bumpRate, `${num(Math.round((conv.bumpRate || 0) * conv.buyers))} de ${num(conv.buyers)} compras`)}
+    ${row("Aceitam upsell", conv.upsellRate, `${num(conv.upsells)} upsell(s) vendido(s)`)}
+  </div></div>`;
+}
+
+export async function geral(req, env, url) {
+  const { period, offers, f, campMap } = await base(env, url);
+  const prev = { from: period.prevFrom, to: period.prevTo };
+  const [cur, old, days, br, recent, pix] = await Promise.all([
+    summary(env, period, f), summary(env, prev, f), daily(env, period, f), breakdowns(env, period, f),
+    env.DB.prepare(`SELECT o.id, o.status, o.method, o.gross_cents, o.created_at, o.kind, o.attribution, o.utm_campaign,
+        (SELECT group_concat(i.role || '|' || i.name, '§') FROM order_items i WHERE i.order_id=o.id AND i.price_cents>0) items
+      FROM orders o WHERE o.is_test=0 AND ${f.orders.replace(/offer_id/g, "o.offer_id")} ORDER BY o.created_at DESC LIMIT 8`).all(),
+    env.DB.prepare(`SELECT id, name, phone, gross_cents, created_at FROM orders WHERE status='pending' AND phone IS NOT NULL AND is_test=0 AND ${f.orders}
+      AND created_at >= ? ORDER BY created_at DESC LIMIT 50`).bind(new Date(Date.now() - 7 * 86400000).toISOString()).all(),
+  ]);
+  const { conv, list } = await buildSuggestions(env, period, f, offers, campMap, cur);
   const sp = (k) => spark(days.map((d) => d[k]));
 
-  // Copiloto: nunca manda escalar com o período no prejuízo
-  const scored = ads.map((a) => { const o = T.of(a.campaign_id); return { ...a, o, v: verdict({ ...a, profit: T.profit(a, o) }, o ? bes.get(o.id) : null) }; });
-  const best = scored.filter((a) => a.v[0] === "Escalar").sort((a, b) => a.spend / a.sales - b.spend / b.sales)[0];
-  const worst = scored.filter((a) => a.v[0] === "Pausar").sort((a, b) => b.spend - a.spend)[0];
-  const nm = (a) => esc(ents.get(a.ad_id)?.name || a.name || `anúncio ${a.ad_id}`);
-  let cop, tone = "";
-  if (!cur.spend && !cur.sales) cop = "Ainda sem gasto nem vendas neste período. Assim que o Meta e o checkout mandarem dados, eu digo o que fazer.";
-  else if (cur.profit < 0) { tone = "bad"; cop = `Período no prejuízo (${brl(cur.profit)}). Não é hora de escalar.${worst ? ` Comece pausando <b>${nm(worst)}</b>: gastou ${brl(worst.spend)} com ${worst.sales} venda(s).` : " Segure os orçamentos e olhe a aba Tráfego."}`; }
-  else if (best) cop = `Lucro de ${brl(cur.profit)} no período. <b>${nm(best)}</b> está com custo por venda de ${brl(best.spend / best.sales)}${best.o && bes.get(best.o.id) ? `, abaixo do equilíbrio (${brl(bes.get(best.o.id))})` : ""}: dá para subir o orçamento em 20%.`;
-  else if (worst) { tone = "warn"; cop = `Período no azul (${brl(cur.profit)}), mas <b>${nm(worst)}</b> está queimando verba: ${brl(worst.spend)} com ${worst.sales} venda(s). Pause ou troque o criativo.`; }
-  else cop = `Período no azul (${brl(cur.profit)}). Mantenha os orçamentos e espere mais vendas antes de escalar.`;
+  let head;
+  if (!cur.spend && !cur.sales && !cur.created) head = `<div class="copilot"><span class="dot"></span><div><b>O que fazer agora</b>Ainda sem gasto nem vendas neste período. Assim que o Meta e os checkouts mandarem dados, as sugestões aparecem aqui.</div></div>`;
+  else if (cur.profit < 0 && !list.some((x) => x.tone === "bad")) head = `<div class="copilot bad"><span class="dot"></span><div><b>O que fazer agora</b>Período no prejuízo (${brl(cur.profit)}). Não é hora de escalar: veja as sugestões abaixo.</div></div>`;
+  else head = "";
+  const sugs = list.length ? `<div class="sugs sec">${list.slice(0, 3).map(suggestionCard).join("")}${list.length > 3 ? `<a class="sug more" data-nav data-keep href="/otimizar">Ver todas as ${list.length} sugestões →</a>` : ""}</div>` : "";
 
   const hero = `<div class="hero ${cur.profit < 0 ? "neg" : ""}"><div class="lbl">Lucro líquido · ${period.from === period.to ? period.from.split("-").reverse().join("/") : `${period.from.split("-").reverse().join("/")} a ${period.to.split("-").reverse().join("/")}`}</div>
     <div class="big">${brl(cur.profit)}</div><div class="row"><span>${delta(cur.profit, old.profit)} vs. período anterior</span><span>ROI ${mult(cur.roi)}</span><span>Margem ${cur.gross ? pct(cur.profit / cur.gross) : "—"}</span></div></div>`;
@@ -56,14 +82,14 @@ export async function geral(req, env, url) {
     ${kpi("Faturamento", brl(cur.gross), { d: delta(cur.gross, old.gross), sp: sp("gross") })}
     ${kpi("Gasto com anúncios", brl(cur.spend), { d: delta(cur.spend, old.spend, { invert: true }), sp: spark(days.map((d) => d.spend), "#f59e0b") })}
     ${kpi("ROAS", mult(cur.roas), { d: delta(cur.roas, old.roas) })}
-    ${kpi("Custo por venda (CPA)", brl(cur.cpa), { d: delta(cur.cpa, old.cpa, { invert: true }), hint: "Gasto ÷ vendas principais (sem contar bump e upsell)" })}
-    ${kpi("Vendas aprovadas", num(cur.sales), { d: delta(cur.sales, old.sales), sp: sp("sales") })}
-    ${kpi("Pix pendentes", `${num(cur.pending)} <small class="mut" style="font-size:14px">${brl(cur.pendingValue)}</small>`, { d: delta(cur.pending, old.pending) })}
-    ${kpi("Ticket médio", brl(cur.ticket), { d: delta(cur.ticket, old.ticket) })}
-    ${kpi("Taxa de checkout", pct(cur.checkoutRate), { d: delta(cur.checkoutRate, old.checkoutRate), hint: "Vendas principais ÷ checkouts iniciados (Meta)" })}
+    ${kpi("Custo por venda (CPA)", brl(cur.cpa), { d: delta(cur.cpa, old.cpa, { invert: true }), hint: "Gasto ÷ vendas principais (bump e upsell não contam como venda nova)" })}
+    ${kpi("Vendas", num(cur.mainSales), { d: delta(cur.mainSales, old.mainSales), sp: sp("sales"), hint: "Pedidos principais pagos" })}
+    ${kpi("Pix pendentes", `${num(cur.pending)} <small class="mut" style="font-size:14px">${brl(cur.pendingValue)}</small>`, { d: delta(cur.pending, old.pending, { invert: true }) })}
+    ${kpi("Ticket médio", brl(cur.ticket), { d: delta(cur.ticket, old.ticket), hint: "Faturamento ÷ vendas principais (inclui bump e upsell)" })}
+    ${kpi("Checkout → venda", pct(cur.checkoutRate), { d: delta(cur.checkoutRate, old.checkoutRate), hint: "Vendas principais ÷ checkouts iniciados (Meta)" })}
   </div>`;
 
-  const steps = [["Cliques", cur.clicks], ["Visitas", cur.lpv], ["Checkouts", cur.ic], ["Pix gerados", cur.created], ["Vendas", cur.sales]];
+  const steps = [["Cliques", cur.clicks], ["Visitas", cur.lpv], ["Checkouts", cur.ic], ["Pedidos gerados", cur.created], ["Vendas", cur.mainSales]];
   const fmax = Math.max(...steps.map((s) => s[1]), 1);
   const funnel = `<div class="card funnel"><h3>Funil</h3>${steps.map(([l, v], i) => `<div class="st"><span class="lab">${l}</span><div class="bar" style="width:${Math.max(2, (v / fmax) * 100)}%"></div><span class="val">${num(v)}</span>
     ${i ? `<span class="cv">${steps[i - 1][1] ? pct(v / steps[i - 1][1]) : "—"} da etapa anterior</span>` : ""}</div>`).join("")}</div>`;
@@ -72,22 +98,22 @@ export async function geral(req, env, url) {
   const wmax = Math.max(...wfRows.map((r) => Math.abs(r[1])), 1);
   const wf = `<div class="card wf"><h3>De onde vem o lucro</h3>${wfRows.map(([l, v, c]) => `<div class="r"><span class="mut">${l}</span><div class="b ${c}" style="width:${Math.max(1, (Math.abs(v) / wmax) * 100)}%"></div><span class="n">${brl(v)}</span></div>`).join("")}</div>`;
 
-  const mtot = br.methods.reduce((s, m) => s + (m.ok || 0), 0) || 1;
-  const methods = `<div class="card"><h3>Vendas por pagamento</h3>${br.methods.length ? br.methods.map((m) => `<div class="hbar"><span>${METHOD[m.method] || m.method} · ${num(m.ok)} de ${num(m.n)} <span class="mut">(${pct(m.n ? m.ok / m.n : null, 0)} aprovação)</span></span><b>${brl(m.v || 0)}</b><div class="t"><i style="width:${((m.ok || 0) / mtot) * 100}%"></i></div></div>`).join("") : `<div class="empty">Nenhum pedido.</div>`}</div>`;
-  const ptot = Math.max(...br.products.map((p) => p.v), 1);
-  const products = `<div class="card"><h3>Vendas por produto</h3>${br.products.length ? br.products.map((p) => `<div class="hbar"><span>${esc(p.name)} ${p.role !== "main" ? badge(p.role === "bump" ? "bump" : "upsell") : ""} <span class="mut">· ${num(p.n)}</span></span><b>${brl(p.v)}</b><div class="t"><i style="width:${(p.v / ptot) * 100}%"></i></div></div>`).join("") : `<div class="empty">Nenhuma venda.</div>`}</div>`;
+  const mixTot = Object.values(conv.mix).reduce((a, b) => a + b, 0) || 1;
+  const mix = `<div class="card"><h3>Faturamento por tipo de produto</h3><div class="stack">${["main", "bump", "upsell"].map((r) => `<i class="r-${r}" style="width:${((conv.mix[r] || 0) / mixTot) * 100}%"></i>`).join("")}</div>
+    <div class="legend" style="margin-top:10px">${["main", "bump", "upsell"].map((r) => `<span><i class="r-${r}"></i>${ROLE[r][0]} ${brl(conv.mix[r] || 0)}</span>`).join("")}</div>
+    <div class="list" style="margin-top:8px">${br.products.slice(0, 6).map((p) => `<div class="it"><span>${esc(p.name)} ${roleTag(p.role)} <span class="mut">· ${num(p.n)}</span></span><b>${brl(p.v)}</b></div>`).join("") || `<div class="empty">Nenhuma venda.</div>`}</div></div>`;
 
-  const last = `<div class="card"><h3>Últimos pedidos</h3><div class="list">${recent.results.length ? recent.results.map((o) => `<div class="it"><div><b>${esc(o.produto || "Pedido")}</b>${o.kind === "upsell" ? " " + badge("upsell") : ""}<br><small class="mut">${new Date(o.created_at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })} · ${METHOD[o.method] || ""} · ${ATTR[o.attribution] || "—"}</small></div><div style="text-align:right"><b>${brl(o.gross_cents)}</b><br>${badge(...(STATUS[o.status] || [o.status]))}</div></div>`).join("") : `<div class="empty">Nenhum pedido ainda.</div>`}</div></div>`;
+  const itemsChips = (s) => String(s || "").split("§").filter(Boolean).map((x) => { const [r, n] = x.split("|"); return `<span class="pchip r-${r}">${esc(n)}</span>`; }).join("");
+  const last = `<div class="card"><h3>Últimas vendas <a data-nav data-keep href="/vendas" class="mut" style="font-size:13px">ver todas →</a></h3><div class="list">${recent.results.length ? recent.results.map((o) => `<div class="it"><div style="min-width:0"><div class="pchips">${itemsChips(o.items) || "<b>Pedido</b>"}</div><small class="mut">${fmtDT(o.created_at)} · ${METHOD[o.method] || ""} · ${esc(o.utm_campaign ? String(o.utm_campaign).split("|")[0] : ATTR[o.attribution] || "—")}</small></div><div style="text-align:right;flex:none"><b>${brl(o.gross_cents)}</b><br>${badge(...(STATUS[o.status] || [o.status]))}</div></div>`).join("") : `<div class="empty">Nenhuma venda ainda.</div>`}</div></div>`;
 
   const wa = (p, n, v) => `https://wa.me/55${String(p).replace(/^55/, "")}?text=${encodeURIComponent(`Oi ${String(n || "").split(" ")[0]}! Vi que você gerou um Pix de ${brl(v)} e ainda não finalizou. Posso te ajudar?`)}`;
-  const recover = `<div class="card"><h3>Recuperar Pix (7 dias) ${badge(`${pix.results.length}`, "warn")}</h3><div class="list">${pix.results.length ? pix.results.slice(0, 8).map((o) => `<div class="it"><div><b>${esc(o.name || "Cliente")}</b><br><small class="mut">${new Date(o.created_at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })} · ${brl(o.gross_cents)}</small></div><a class="btn sm" target="_blank" rel="noopener" href="${wa(o.phone, o.name, o.gross_cents)}">WhatsApp</a></div>`).join("") : `<div class="empty">Nenhum Pix pendente para recuperar.</div>`}${pix.results.length > 8 ? `<p class="mut" style="font-size:13px;margin:8px 0 0">+ ${pix.results.length - 8} mais antigos</p>` : ""}</div></div>`;
+  const recover = `<div class="card"><h3>Recuperar Pix (7 dias) ${badge(`${pix.results.length}`, "warn")}</h3><div class="list">${pix.results.length ? pix.results.slice(0, 8).map((o) => `<div class="it"><div><b>${esc(o.name || "Cliente")}</b><br><small class="mut">${fmtDT(o.created_at)} · ${brl(o.gross_cents)}</small></div><a class="btn sm" target="_blank" rel="noopener" href="${wa(o.phone, o.name, o.gross_cents)}">WhatsApp</a></div>`).join("") : `<div class="empty">Nenhum Pix pendente para recuperar.</div>`}${pix.results.length > 8 ? `<p class="mut" style="font-size:13px;margin:8px 0 0">+ ${pix.results.length - 8} mais antigos</p>` : ""}</div></div>`;
 
   const body = `${topbar(url, "Geral", period, offers)}
-  <div class="copilot ${tone}"><span class="dot"></span><div><b>O que fazer agora</b>${cop}</div></div>
-  ${hero}${kpis}
+  ${head}${hero}${sugs}${kpis}
+  <div class="grid g2 sec">${convCard(conv)}${mix}</div>
   <div class="grid g2 sec"><div class="card"><h3>Resultado por dia</h3>${dailyChart(days)}</div>${funnel}</div>
   <div class="grid g2 sec">${wf}<div class="card"><h3>Vendas por horário</h3>${hoursChart(br.hours)}</div></div>
-  <div class="grid g2 sec">${methods}${products}</div>
   <div class="grid g2 sec">${last}${recover}</div>`;
   return page(req, { title: "Geral", active: "geral", body, url });
 }
@@ -262,32 +288,10 @@ export async function criativos(req, env, url) {
   return page(req, { title: "Criativos", active: "criativos", body, url });
 }
 
-// ---------------- Ofertas ----------------
-export async function ofertasPage(req, env, url) {
-  const { period, offers, campMap } = await base(env, url);
-  const bes = await breakevens(env, offers);
-  const rows = await Promise.all(offers.map(async (o) => ({ o, s: await summary(env, period, offerFilters(o.id, campMap), [o]) })));
-  const cards = rows.map(({ o, s }) => `<div class="card"><h3><span style="color:var(--txt);font-size:16px">${esc(o.name)}</span>${badge(s.profit >= 0 ? "no azul" : "no vermelho", s.profit >= 0 ? "good" : "bad")}</h3>
-    <div class="grid g3" style="gap:10px"><div><span class="mut">Lucro</span><br><b class="${s.profit >= 0 ? "pos" : "negv"}">${brl(s.profit)}</b></div><div><span class="mut">Faturamento</span><br><b>${brl(s.gross)}</b></div><div><span class="mut">Gasto</span><br><b>${brl(s.spend)}</b></div>
-    <div><span class="mut">Vendas principais</span><br><b>${num(s.mainSales)}</b></div><div><span class="mut">CPA</span><br><b>${brl(s.cpa)}</b></div><div><span class="mut">Equilíbrio (CPA máx.)</span><br><b>${bes.get(o.id) ? brl(bes.get(o.id)) : "—"}</b></div></div>
-    <p class="mut" style="font-size:12.5px;margin:10px 0 0">Produto: ${esc(o.product_keywords) || "—"} · Campanha: ${esc(o.campaign_keywords) || "—"} · ${(campMap.get(o.id) || new Set()).size} campanha(s) · custo ${o.product_cost_pct}% · imposto ${o.tax_pct}% · reembolso ${o.refund_pct}%</p>
-    <form method="post" action="/ofertas/apagar" style="margin-top:10px"><input type="hidden" name="id" value="${o.id}"><button class="btn ghost sm" onclick="return confirm('Apagar a oferta ${esc(o.name)}?')">Apagar</button></form></div>`).join("");
-  const form = `<div class="card"><h3>Nova oferta</h3><form class="f" method="post" action="/ofertas">
-    <label>Nome<input name="name" required maxlength="80" placeholder="Cobre-leito"></label>
-    <label>Palavras do produto (separe por vírgula)<input name="product_keywords" maxlength="300" placeholder="kit cobre leito, kit-, upsell-"></label>
-    <label>Palavras da campanha no Meta<input name="campaign_keywords" maxlength="300" placeholder="cobre, gemini"></label>
-    <label>Produto principal (conta como venda principal)<input name="main_keywords" maxlength="300" placeholder="kit cobre leito"></label>
-    <div class="grid g3" style="gap:10px"><label>Custo produto + frete (%)<input name="product_cost_pct" type="number" step="0.1" min="0" max="100"></label>
-    <label>Imposto (%)<input name="tax_pct" type="number" step="0.1" min="0" max="100"></label><label>Reembolso (%)<input name="refund_pct" type="number" step="0.1" min="0" max="100"></label></div>
-    <button class="btn">Salvar oferta</button></form></div>`;
-  const body = `${topbar(url, "Ofertas", period, offers, { offerFilter: false })}<div class="grid g2">${cards}${form}</div>`;
-  return page(req, { title: "Ofertas", active: "ofertas", body, url });
-}
-
 // ---------------- Financeiro ----------------
 export async function financeiro(req, env, url) {
   const { period, offers, f } = await base(env, url);
-  const s = await summary(env, period, f, offers);
+  const s = await summary(env, period, f);
   const { results: exp } = await env.DB.prepare("SELECT * FROM expenses ORDER BY date DESC").all();
   const months = Math.max(1, Math.round(period.len / 30));
   const fixed = exp.filter((e) => e.kind === "fixa" && e.date <= period.to);
@@ -375,11 +379,11 @@ const chk = (name, on, label) => `<label style="display:flex;gap:10px;align-item
 function pixelForm(p, offers) {
   const v = p || { ic_mode: "auto", checkout_urls: "checkout", purchase_mode: "approved", value_mode: "gross", send_ip: 1, browser_pixel: 1, enabled: 1 };
   return `<form class="f" method="post" action="/pixels" autocomplete="off">${p ? `<input type="hidden" name="id" value="${esc(p.id)}">` : ""}
-  <div class="grid g2" style="gap:10px"><label>Nome<input name="name" required maxlength="80" value="${esc(v.name || "")}" placeholder="Cobre-leito"></label>
-  <label>ID do pixel da Meta<input name="pixel_id" required inputmode="numeric" value="${esc(v.pixel_id || "")}" placeholder="1559361762633748"></label></div>
+  <div class="grid g2" style="gap:10px"><label>Nome<input name="name" required maxlength="80" value="${esc(v.name || "")}" placeholder="Nome do pixel"></label>
+  <label>ID do pixel da Meta<input name="pixel_id" required inputmode="numeric" value="${esc(v.pixel_id || "")}" placeholder="Só números"></label></div>
   <label>Token da API de Conversões ${p ? "(deixe vazio para manter o atual)" : ""}<input name="token" type="password" autocomplete="new-password" placeholder="${p?.token_enc ? "•••••••• guardado" : "Gerenciador de Eventos › Configurações › Gerar token"}"></label>
   <div class="grid g2" style="gap:10px"><label>Oferta${sel("offer_id", [["", "Qualquer"], ...offers.map((o) => [o.id, esc(o.name)])], v.offer_id ?? "")}</label>
-  <label>Produtos (vazio = qualquer)<input name="products" value="${esc(v.products || "")}" placeholder="cobre leito, travesseiro"></label></div>
+  <label>Produtos (vazio = qualquer)<input name="products" value="${esc(v.products || "")}" placeholder="vazio = qualquer produto"></label></div>
   <h3 style="margin:8px 0 0">Initiate Checkout</h3>
   <div class="grid g2" style="gap:10px"><label>Envio${sel("ic_mode", [["auto", "Automático (botão de compra ou link do checkout)"], ["text", "Só botões com o texto abaixo"], ["off", "Desabilitado"]], v.ic_mode)}</label>
   <label>Texto do botão de compra<input name="ic_texts" value="${esc(v.ic_texts || "")}" placeholder="comprar agora, finalizar compra"></label></div>
@@ -422,7 +426,7 @@ async function apiTab(env, origin, created) {
 header  x-api-token: &lt;sua credencial&gt;</div>
   <p class="mut" style="font-size:13px">Para reenviar vendas antigas sem disparar eventos no pixel, mande <b>"backfill": true</b> no JSON. Campos extras aceitos: fbc, fbp, visitorId, eventId, customer.userAgent.</p></div>
   <div class="card"><h3>Credenciais de API</h3><div class="list">${toks.map((t) => `<div class="it"><div><b>${esc(t.name)}</b><br><small class="mut">criada ${fmt(t.created_at)} · último uso ${fmt(t.last_used_at)}</small></div><form method="post" action="/tokens/apagar"><input type="hidden" name="id" value="${t.id}"><button class="btn ghost sm" onclick="return confirm('Apagar a credencial ${esc(t.name)}? O checkout que usa ela para de enviar vendas.')">Apagar</button></form></div>`).join("") || `<div class="empty">Nenhuma credencial ainda.</div>`}</div>
-  <form class="f" method="post" action="/tokens" style="margin-top:12px"><label>Nome<input name="name" required maxlength="60" placeholder="Bella Maison (Lovable)"></label><button class="btn">Criar credencial</button></form></div></div>`;
+  <form class="f" method="post" action="/tokens" style="margin-top:12px"><label>Nome<input name="name" required maxlength="60" placeholder="Nome da loja ou checkout"></label><button class="btn">Criar credencial</button></form></div></div>`;
 }
 
 async function contasTab(env) {
@@ -435,14 +439,27 @@ async function contasTab(env) {
   <div class="card"><h3>Filtrar contas</h3><form class="f" method="post" action="/config"><label>Puxar só estas contas (IDs separados por vírgula; vazio = todas)<input name="meta_accounts" value="${esc(acc)}"></label><button class="btn">Salvar</button></form></div></div>`;
 }
 
+async function taxasTab(env) {
+  const st = Object.fromEntries((await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('tax_pct','gw_pct','gw_fixed_cents')").all()).results.map((r) => [r.key, r.value]));
+  const n = (v) => (v == null || v === "" ? "" : String(v).replace(".", ","));
+  return `<div class="grid g2"><div class="card"><h3>Taxas e impostos padrão</h3>
+    <form class="f" method="post" action="/taxas"><label>Imposto sobre o faturamento (%)<input name="tax_pct" inputmode="decimal" value="${n(st.tax_pct)}" placeholder="ex.: 6"></label>
+    <div class="grid g2" style="gap:10px"><label>Taxa do gateway (%)<input name="gw_pct" inputmode="decimal" value="${n(st.gw_pct)}" placeholder="ex.: 3,99"></label>
+    <label>Taxa fixa por venda (R$)<input name="gw_fixed" inputmode="decimal" value="${st.gw_fixed_cents ? n((st.gw_fixed_cents / 100).toFixed(2)) : ""}" placeholder="ex.: 1,00"></label></div>
+    <button class="btn">Salvar e recalcular</button></form></div>
+    <div class="card"><h3>Como o lucro é calculado</h3><p class="mut" style="margin-top:0">Lucro = faturamento − taxa do gateway − custo dos produtos − imposto − anúncios.</p>
+    <p class="mut">A taxa do gateway só é estimada quando o checkout não manda a taxa real. O custo é o de cada produto (aba Ofertas). O imposto de uma oferta pode ser diferente do padrão (Ofertas › Ajustes da oferta). Ao salvar, todas as vendas antigas são recalculadas.</p></div></div>`;
+}
+
 export async function config(req, env, url, created = null) {
   const { period, offers } = await base(env, url);
   const origin = url.origin;
   const aba = created ? "api" : (url.searchParams.get("aba") || "pixels");
-  const tabs = [["pixels", "Pixels"], ["api", "Webhooks e API"], ["contas", "Contas de anúncio"], ["sessao", "Sessão"]];
+  const tabs = [["pixels", "Pixels"], ["api", "Webhooks e API"], ["taxas", "Taxas e impostos"], ["contas", "Contas de anúncio"], ["sessao", "Sessão"]];
   let inner;
   if (aba === "api") inner = await apiTab(env, origin, created);
   else if (aba === "contas") inner = await contasTab(env);
+  else if (aba === "taxas") inner = await taxasTab(env);
   else if (aba === "sessao") inner = `<div class="card"><h3>Sessão</h3><p class="mut" style="margin-top:0">Versão ${esc((await import("./ui.js")).VERSION)}</p><form method="post" action="/sair"><button class="btn ghost">Sair deste aparelho</button></form></div>`;
   else inner = await pixelsTab(env, origin, offers);
   const body = `${topbar(url, "Integrações", period, offers, { periods: false, offerFilter: false })}

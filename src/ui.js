@@ -1,5 +1,5 @@
 // Layout, estilo e componentes do painel (HTML no servidor, quase nada de JS).
-export const VERSION = "2.1.0";
+export const VERSION = "2.2.0";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export const brl = (c, dec = true) => c == null ? "—" : (Number(c) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL", minimumFractionDigits: dec ? 2 : 0, maximumFractionDigits: dec ? 2 : 0 });
@@ -16,14 +16,19 @@ const I = {
   tracking: '<path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2m0 16a6 6 0 1 1 6-6 6 6 0 0 1-6 6m0-9a3 3 0 1 0 3 3 3 3 0 0 0-3-3"/>',
   testes: '<path d="M7 2v2h1v6.3L3.5 18A2.7 2.7 0 0 0 5.8 22h12.4a2.7 2.7 0 0 0 2.3-4L16 10.3V4h1V2zm3 2h4v6.8l1.6 2.7H8.4l1.6-2.7z"/>',
   config: '<path d="M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.3 7.3 0 0 0-1.7-1L15 3h-4l-.4 2.7a7.3 7.3 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.3 7.3 0 0 0 1.7 1L11 21h4l.4-2.7a7.3 7.3 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 3.5-3.5 3.5 3.5 0 0 1-3.5 3.5"/>',
+  vendas: '<path d="M7 18a2 2 0 1 0 2 2 2 2 0 0 0-2-2M1 2v2h2l3.6 7.6-1.4 2.4A2 2 0 0 0 7 17h12v-2H7.4a.3.3 0 0 1-.2-.4l.9-1.6h7.4a2 2 0 0 0 1.8-1l3.6-6.5A1 1 0 0 0 20 4H5.2l-.9-2zm16 16a2 2 0 1 0 2 2 2 2 0 0 0-2-2"/>',
+  otimizar: '<path d="M7 2v11h3v9l7-12h-4l4-8z"/>',
+  mais: '<path d="M6 10a2 2 0 1 0 2 2 2 2 0 0 0-2-2m12 0a2 2 0 1 0 2 2 2 2 0 0 0-2-2m-6 0a2 2 0 1 0 2 2 2 2 0 0 0-2-2"/>',
   sync: '<path d="M17.7 6.3A8 8 0 1 0 20 12h-2a6 6 0 1 1-1.8-4.2L13 11h7V4z"/>',
   moon: '<path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9"/>',
 };
 export const icon = (n, s = 20) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${I[n] || ""}</svg>`;
 
+// Último campo: aparece na barra do celular (os outros ficam em "Mais").
 export const NAV = [
-  ["/", "geral", "Geral"], ["/ofertas", "ofertas", "Ofertas"], ["/trafego", "trafego", "Tráfego"], ["/criativos", "criativos", "Criativos"],
-  ["/financeiro", "financeiro", "Financeiro"], ["/tracking", "tracking", "Tracking"], ["/testes", "testes", "Testes"], ["/config", "config", "Integrações"],
+  ["/", "geral", "Geral", 1], ["/vendas", "vendas", "Vendas", 1], ["/trafego", "trafego", "Tráfego", 1], ["/otimizar", "otimizar", "Otimizar", 1],
+  ["/criativos", "criativos", "Criativos"], ["/ofertas", "ofertas", "Ofertas"], ["/financeiro", "financeiro", "Financeiro"],
+  ["/tracking", "tracking", "Tracking"], ["/testes", "testes", "Testes"], ["/config", "config", "Integrações"],
 ];
 
 const CSS = `
@@ -134,7 +139,40 @@ form.f select,form.f input{width:100%;min-width:0}.grid>*{min-width:0}.code{max-
  .top h1{font-size:18px;width:100%}
  .tbl th:first-child,.tbl td:first-child{min-width:150px;max-width:170px;font-size:13px;overflow-wrap:anywhere}.tbl tr.lv1 td:first-child{padding-left:18px}.tbl tr.lv2 td:first-child{padding-left:26px}.name img{display:none}.kpi .v{font-size:21px}
  .funnel .st{grid-template-columns:86px 1fr 56px}.wf .r{grid-template-columns:96px 1fr 96px}
-}`;
+}
+.sugs{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px}
+.sug{display:flex;flex-direction:column;gap:4px;padding:14px 16px;border-radius:var(--r);background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--line);box-shadow:var(--shadow);transition:border-color .15s,transform .15s}
+.sug:hover{transform:translateY(-1px)}.sug.bad{border-left-color:var(--bad)}.sug.warn{border-left-color:var(--warn)}.sug.good{border-left-color:var(--acc)}
+.sug .tag{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
+.sug b{font-size:15px;line-height:1.3}.sug .why{font-size:13px;color:var(--mut)}.sug .todo{font-size:13.5px;margin-top:2px}
+.sug.more{justify-content:center;align-items:center;color:var(--acc);font-weight:650;border-left-color:var(--acc)}
+.sech{margin:22px 0 10px;font-size:14px;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+.cvgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.cvgrid .cv{display:flex;flex-direction:column;gap:2px;padding:12px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+.cvgrid .cv b{font-size:24px;letter-spacing:-.02em}.cvgrid .cv span{font-size:13px;font-weight:600}.cvgrid .cv small{font-size:12px}
+.r-main{--rc:var(--acc)}.r-bump{--rc:var(--blue)}.r-upsell{--rc:var(--violet)}.r-gift{--rc:var(--mut)}
+.legend i.r-main,.legend i.r-bump,.legend i.r-upsell,.legend i.r-gift,.stack i{background:var(--rc)}
+.stack{display:flex;height:14px;border-radius:999px;overflow:hidden;background:var(--panel2);gap:2px}.stack i{display:block;height:100%}
+.pchips{display:flex;flex-wrap:wrap;gap:5px}
+.pchip{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;padding:3px 9px 3px 8px;border-radius:999px;background:color-mix(in srgb,var(--rc) 14%,transparent);color:var(--txt);border:1px solid color-mix(in srgb,var(--rc) 35%,transparent);max-width:100%;overflow-wrap:anywhere}
+.pchip:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--rc);flex:none}
+.sales{display:grid;gap:6px}
+.sale{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;display:grid;gap:6px;box-shadow:var(--shadow)}
+.s-top{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.s-val{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none}
+.s-mid{font-size:13.5px}.s-mid .path i{color:var(--mut);font-style:normal;margin:0 2px}.s-bot{font-size:12.5px}
+.pager{display:flex;justify-content:space-between;align-items:center;margin-top:12px}
+.offer{margin-bottom:14px}.offer-h{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.offer h2{margin:0 0 2px;font-size:19px}
+.ostats{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:8px;margin-top:12px}
+.ostats div{display:flex;flex-direction:column;padding:8px 10px;border-radius:10px;background:var(--panel2)}.ostats span{font-size:12px}.ostats b{font-size:16px}
+.ptbl td.nm{min-width:200px}.ptbl .sel{min-height:36px;padding:6px 8px}
+.chip.cust{cursor:pointer}.custdates{display:flex;gap:6px;align-items:center}
+.nav .more{display:none}
+@media (min-width:1000px){.sale{grid-template-columns:minmax(0,1.3fr) minmax(0,1.4fr) 210px 120px;grid-template-areas:"p o d v";align-items:center;padding:10px 14px}.sale .s-top{display:contents}.s-top .pchips{grid-area:p}.s-val{grid-area:v}.s-mid{grid-area:o}.s-bot{grid-area:d}}
+.rtag{display:inline-block;font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:color-mix(in srgb,var(--rc) 16%,transparent);color:var(--rc);vertical-align:1px}
+@media (max-width:1100px){.ostats{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:760px){.sugs{grid-template-columns:1fr}.offer-h{flex-direction:column}.nav a.x{display:none}.nav .more{display:flex}
+ .nav.open{flex-wrap:wrap}.nav.open a.x{display:flex;flex:1 0 30%;order:-1;flex-direction:row;font-size:13px;justify-content:flex-start;padding:10px 12px;gap:8px}
+ .cvgrid .cv b{font-size:20px}}`;
 
 const JS = `
 (function(){var busy=false;
@@ -146,6 +184,7 @@ function mark(){var p=location.pathname;document.querySelectorAll('.nav a').forE
 document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[data-nav]');if(!a||e.metaKey||e.ctrlKey)return;e.preventDefault();
 var u=new URL(a.href,location.href);if(a.hasAttribute('data-keep')){var q=new URLSearchParams(location.search);['p','de','ate','o'].forEach(function(k){if(q.get(k)&&!u.searchParams.get(k))u.searchParams.set(k,q.get(k))})}go(u.pathname+u.search,true)});
 document.addEventListener('change',function(e){var f=e.target.closest&&e.target.closest('form[data-auto]');if(f){var u=new URL(f.action||location.href,location.href);new FormData(f).forEach(function(v,k){if(v)u.searchParams.set(k,v);else u.searchParams.delete(k)});go(u.pathname+u.search,true)}});
+document.addEventListener('click',function(e){var m=e.target.closest&&e.target.closest('.nav .more');var n=document.querySelector('.nav');if(m){e.preventDefault();n.classList.toggle('open');return}if(n&&n.classList.contains('open')&&e.target.closest('.nav a'))n.classList.remove('open')},true);
 window.addEventListener('popstate',function(){go(location.pathname+location.search,false)});
 function grid(){var t=document.querySelector('table.lf-grid');if(!t)return;
 var K='lf_cols',def=[].map.call(document.querySelectorAll('#colsdlg input'),function(i){return i.dataset.def==='1'?i.value:null}).filter(Boolean),cols;
@@ -177,7 +216,8 @@ export function page(req, { title, active, body, url }) {
   if (req.headers.get("x-partial") === "1") {
     return new Response(`${title} · Letalfy\n${inner}`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   }
-  const nav = NAV.map(([href, ic, label]) => `<a href="${href}${qs}" data-nav data-keep class="${active === ic ? "on" : ""}">${icon(ic)}<span>${label}</span></a>`).join("");
+  const nav = NAV.map(([href, ic, label, m]) => `<a href="${href}${qs}" data-nav data-keep class="${active === ic ? "on" : ""}${m ? "" : " x"}">${icon(ic)}<span>${label}</span></a>`).join("")
+    + `<a href="#" class="more" role="button">${icon("mais")}<span>Mais</span></a>`;
   const html = `<!doctype html><html lang="pt-BR" data-theme="${theme}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="${theme === "light" ? "#f4f6f5" : "#0a0c0b"}">
 <meta name="letalfy-version" content="${VERSION}"><title>${esc(title)} · Letalfy</title><style>${CSS}</style></head><body>
@@ -193,8 +233,9 @@ export function topbar(url, title, period, offers, { periods = true, offerFilter
   const o = url.searchParams.get("o") || "";
   const link = (p) => { const u = new URLSearchParams(); u.set("p", p); if (o) u.set("o", o); return `${url.pathname}?${u}`; };
   const chips = periods ? `<div class="chips">${PERIODS.map(([k, l]) => `<a class="chip ${period.key === k ? "on" : ""}" href="${link(k)}" data-nav>${l}</a>`).join("")}
-    <form data-auto action="${url.pathname}" style="display:flex;gap:6px"><input type="hidden" name="p" value="custom">${o ? `<input type="hidden" name="o" value="${esc(o)}">` : ""}
-    <input class="sel" type="date" name="de" value="${period.key === "custom" ? period.from : ""}" aria-label="De"><input class="sel" type="date" name="ate" value="${period.key === "custom" ? period.to : ""}" aria-label="Até"></form></div>` : "";
+    <details ${period.key === "custom" ? "open" : ""}><summary class="chip cust ${period.key === "custom" ? "on" : ""}">${period.key === "custom" ? `${period.from.split("-").reverse().join("/")} – ${period.to.split("-").reverse().join("/")}` : "Escolher datas"}</summary>
+    <form data-auto action="${url.pathname}" class="custdates" style="margin-top:6px"><input type="hidden" name="p" value="custom">${o ? `<input type="hidden" name="o" value="${esc(o)}">` : ""}
+    <input class="sel" type="date" lang="pt-BR" name="de" value="${period.key === "custom" ? period.from : ""}" aria-label="De"><span class="mut">até</span><input class="sel" type="date" lang="pt-BR" name="ate" value="${period.key === "custom" ? period.to : ""}" aria-label="Até"></form></details></div>` : "";
   const offerSel = offerFilter && offers.length ? `<form data-auto action="${url.pathname}"><input type="hidden" name="p" value="${esc(period.key)}">
     ${period.key === "custom" ? `<input type="hidden" name="de" value="${period.from}"><input type="hidden" name="ate" value="${period.to}">` : ""}
     <select class="sel" name="o" aria-label="Oferta"><option value="">Todas as ofertas</option>${offers.map((f) => `<option value="${f.id}" ${String(f.id) === o ? "selected" : ""}>${esc(f.name)}</option>`).join("")}</select></form>` : "";

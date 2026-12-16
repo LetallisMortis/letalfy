@@ -32,13 +32,24 @@ export const dateList = (from, to) => { const out = []; for (let d = from; d <= 
 
 const kw = (s) => String(s || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
 
-/** Campanhas de cada oferta (pelas palavras da campanha) para separar o gasto. */
+/**
+ * Campanhas de cada oferta, sem configurar nada: as que já trouxeram pedidos da oferta, as que levaram visitas
+ * para o domínio da página da oferta e, se preenchido, as que têm a palavra-chave no nome.
+ */
 export async function offerCampaigns(env, offers) {
-  const { results } = await env.DB.prepare("SELECT id, name FROM meta_entities WHERE level='campaign'").all();
+  const [camps, byOrders, byVisits] = await env.DB.batch([
+    env.DB.prepare("SELECT id, name FROM meta_entities WHERE level='campaign'"),
+    env.DB.prepare("SELECT DISTINCT offer_id, campaign_id FROM orders WHERE campaign_id IS NOT NULL AND offer_id IS NOT NULL"),
+    env.DB.prepare("SELECT DISTINCT host, campaign_id FROM visits WHERE campaign_id IS NOT NULL AND host IS NOT NULL"),
+  ]);
   const map = new Map();
   for (const o of offers) {
+    const set = new Set(byOrders.results.filter((r) => r.offer_id === o.id).map((r) => r.campaign_id));
+    const hosts = kw(o.hosts);
+    for (const v of byVisits.results) if (hosts.includes(String(v.host).toLowerCase())) set.add(v.campaign_id);
     const words = kw(o.campaign_keywords);
-    map.set(o.id, new Set(results.filter((c) => words.length && words.some((w) => (c.name || "").toLowerCase().includes(w))).map((c) => c.id)));
+    if (words.length) for (const c of camps.results) if (words.some((w) => (c.name || "").toLowerCase().includes(w))) set.add(c.id);
+    map.set(o.id, set);
   }
   return map;
 }
@@ -55,41 +66,78 @@ export function offerFilters(offerId, campMap) {
 const LOCAL_DATE = "date(created_at,'-3 hours')";
 
 /** Números do período: vendas, gasto, lucro e o funil. */
-export async function summary(env, range, f, offers) {
-  const costPct = offers.length ? null : 0;
-  const [o, s, pend, cost] = await env.DB.batch([
-    env.DB.prepare(`SELECT COUNT(*) n, SUM(kind='main') main, COALESCE(SUM(gross_cents),0) gross, COALESCE(SUM(net_cents),0) net, COALESCE(SUM(fee_cents),0) fee
+export async function summary(env, range, f) {
+  const [o, s, pend] = await env.DB.batch([
+    env.DB.prepare(`SELECT COUNT(*) n, SUM(kind='main') main, COALESCE(SUM(gross_cents),0) gross, COALESCE(SUM(net_cents),0) net,
+        COALESCE(SUM(fee_est_cents),0) fee, COALESCE(SUM(cost_cents),0) product, COALESCE(SUM(tax_cents),0) tax, COALESCE(SUM(margin_cents),0) margin
       FROM orders WHERE status='approved' AND is_test=0 AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ? AND ?`).bind(range.from, range.to),
     env.DB.prepare(`SELECT COALESCE(SUM(spend_cents),0) spend, COALESCE(SUM(link_clicks),0) clicks, COALESCE(SUM(lpv),0) lpv, COALESCE(SUM(ic),0) ic, COALESCE(SUM(impressions),0) imp
       FROM meta_insights WHERE ${f.spend} AND date BETWEEN ? AND ?`).bind(range.from, range.to),
-    env.DB.prepare(`SELECT COUNT(*) n, COALESCE(SUM(gross_cents),0) v, (SELECT COUNT(*) FROM orders WHERE is_test=0 AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ?1 AND ?2) total,
+    env.DB.prepare(`SELECT COUNT(*) n, COALESCE(SUM(gross_cents),0) v, (SELECT COUNT(*) FROM orders WHERE is_test=0 AND kind='main' AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ?1 AND ?2) total,
       (SELECT COUNT(*) FROM orders WHERE status IN ('refunded','chargeback') AND is_test=0 AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ?1 AND ?2) refunded
       FROM orders WHERE status='pending' AND is_test=0 AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ?1 AND ?2`).bind(range.from, range.to),
-    env.DB.prepare(`SELECT COALESCE(SUM(o.gross_cents * f.product_cost_pct / 100.0),0) product, COALESCE(SUM(o.gross_cents * f.tax_pct / 100.0),0) tax
-      FROM orders o LEFT JOIN offers f ON f.id=o.offer_id WHERE o.status='approved' AND o.is_test=0 AND ${f.orders.replace("offer_id", "o.offer_id")} AND date(o.created_at,'-3 hours') BETWEEN ? AND ?`).bind(range.from, range.to),
   ]);
-  void costPct;
-  const r = o.results[0], m = s.results[0], p = pend.results[0], c = cost.results[0];
-  const product = Math.round(c.product), tax = Math.round(c.tax);
-  const profit = r.net - product - tax - m.spend;
+  const r = o.results[0], m = s.results[0], p = pend.results[0];
+  const profit = r.margin - m.spend;
   return {
-    sales: r.n, mainSales: r.main || 0, gross: r.gross, net: r.net, fee: r.fee, product, tax,
+    sales: r.n, mainSales: r.main || 0, gross: r.gross, net: r.net, fee: r.fee, product: r.product, tax: r.tax,
     spend: m.spend, clicks: m.clicks, lpv: m.lpv, ic: m.ic, imp: m.imp,
     pending: p.n, pendingValue: p.v, created: p.total, refunded: p.refunded,
     profit,
     roas: m.spend ? r.gross / m.spend : null,
     roi: m.spend ? profit / m.spend : null,
     cpa: r.main ? m.spend / r.main : null,
-    ticket: r.n ? r.gross / r.n : null,
-    approval: p.total ? r.n / p.total : null,
+    ticket: r.main ? r.gross / r.main : null,
+    approval: p.total ? (r.main || 0) / p.total : null,
     checkoutRate: m.ic ? (r.main || 0) / m.ic : null,
+  };
+}
+
+/**
+ * Conversões: gateway (pedido gerado → pago, por forma de pagamento), order bump e upsell (geral e por produto).
+ * Bump: % dos pedidos principais pagos que levaram o bump. Upsell: % dos compradores que aceitaram o upsell.
+ */
+export async function conversions(env, range, f) {
+  const of = f.orders.replace(/offer_id/g, "o.offer_id");
+  const [gw, base, bumps, ups, mix] = await env.DB.batch([
+    env.DB.prepare(`SELECT method, COUNT(*) n, SUM(status='approved') ok, SUM(status='pending') pend, SUM(status='refused') refused
+      FROM orders WHERE is_test=0 AND kind='main' AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ? AND ? GROUP BY method`).bind(range.from, range.to),
+    env.DB.prepare(`SELECT COUNT(*) buyers, (SELECT COUNT(DISTINCT o.id) FROM orders o JOIN order_items i ON i.order_id=o.id
+        WHERE o.status='approved' AND o.is_test=0 AND o.kind='main' AND i.role='bump' AND ${of} AND date(o.created_at,'-3 hours') BETWEEN ?1 AND ?2) withBump,
+      (SELECT COUNT(*) FROM orders o WHERE o.status='approved' AND o.is_test=0 AND o.kind='upsell' AND ${of} AND date(o.created_at,'-3 hours') BETWEEN ?1 AND ?2) upsells,
+      (SELECT COUNT(DISTINCT o.parent_id) FROM orders o WHERE o.status='approved' AND o.is_test=0 AND o.kind='upsell' AND o.parent_id IS NOT NULL AND ${of} AND date(o.created_at,'-3 hours') BETWEEN ?1 AND ?2) upBuyers
+      FROM orders WHERE status='approved' AND is_test=0 AND kind='main' AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ?1 AND ?2`).bind(range.from, range.to),
+    env.DB.prepare(`SELECT i.product_key k, i.name, o.offer_id, COUNT(DISTINCT o.id) n, SUM(i.price_cents*i.qty) v
+      FROM order_items i JOIN orders o ON o.id=i.order_id WHERE i.role='bump' AND o.status='approved' AND o.is_test=0 AND ${of}
+      AND date(o.created_at,'-3 hours') BETWEEN ? AND ? GROUP BY i.product_key ORDER BY n DESC LIMIT 20`).bind(range.from, range.to),
+    env.DB.prepare(`SELECT i.product_key k, i.name, o.offer_id, COUNT(DISTINCT o.id) n, SUM(i.price_cents*i.qty) v,
+      SUM(o.status='approved') ok, COUNT(*) total
+      FROM order_items i JOIN orders o ON o.id=i.order_id WHERE i.role='upsell' AND o.is_test=0 AND ${of}
+      AND date(o.created_at,'-3 hours') BETWEEN ? AND ? GROUP BY i.product_key ORDER BY n DESC LIMIT 20`).bind(range.from, range.to),
+    env.DB.prepare(`SELECT i.role, SUM(i.price_cents*i.qty) v, COUNT(*) n FROM order_items i JOIN orders o ON o.id=i.order_id
+      WHERE o.status='approved' AND o.is_test=0 AND ${of} AND date(o.created_at,'-3 hours') BETWEEN ? AND ? GROUP BY i.role`).bind(range.from, range.to),
+  ]);
+  const b = base.results[0] || {};
+  // compradores por oferta, para a taxa de cada bump/upsell ser sobre os pedidos da oferta dele
+  const { results: perOffer } = await env.DB.prepare(`SELECT offer_id, COUNT(*) n FROM orders WHERE status='approved' AND is_test=0 AND kind='main'
+    AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ? AND ? GROUP BY offer_id`).bind(range.from, range.to).all();
+  const buyersOf = (id) => perOffer.find((x) => x.offer_id === id)?.n || 0;
+  return {
+    gateway: gw.results.map((g) => ({ ...g, rate: g.n ? g.ok / g.n : null })),
+    buyers: b.buyers || 0,
+    bumpRate: b.buyers ? (b.withBump || 0) / b.buyers : null,
+    upsellRate: b.buyers ? (b.upBuyers || 0) / b.buyers : null,
+    upsells: b.upsells || 0,
+    bumps: bumps.results.map((x) => ({ ...x, rate: buyersOf(x.offer_id) ? x.n / buyersOf(x.offer_id) : null, base: buyersOf(x.offer_id) })),
+    ups: ups.results.map((x) => ({ ...x, rate: buyersOf(x.offer_id) ? x.ok / buyersOf(x.offer_id) : null, base: buyersOf(x.offer_id) })),
+    mix: Object.fromEntries(mix.results.map((x) => [x.role, x.v || 0])),
   };
 }
 
 /** Série diária (para mini gráficos e o gráfico do período). */
 export async function daily(env, range, f) {
   const [o, s] = await env.DB.batch([
-    env.DB.prepare(`SELECT ${LOCAL_DATE} d, COUNT(*) n, SUM(gross_cents) gross, SUM(net_cents) net FROM orders
+    env.DB.prepare(`SELECT ${LOCAL_DATE} d, COUNT(*) n, SUM(gross_cents) gross, SUM(margin_cents) net FROM orders
       WHERE status='approved' AND is_test=0 AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ? AND ? GROUP BY d`).bind(range.from, range.to),
     env.DB.prepare(`SELECT date d, SUM(spend_cents) spend, SUM(ic) ic FROM meta_insights WHERE ${f.spend} AND date BETWEEN ? AND ? GROUP BY d`).bind(range.from, range.to),
   ]);
@@ -120,7 +168,7 @@ export async function adRows(env, range, f) {
                FROM meta_insights WHERE ${f.spend} AND date BETWEEN ?1 AND ?2 GROUP BY ad_id),
          v AS (SELECT ad_id, MAX(adset_id) adset_id, MAX(campaign_id) campaign_id, MAX(utm_campaign) u_c, MAX(utm_medium) u_s, MAX(utm_content) u_a,
                  SUM(status='approved' AND kind='main') sales, SUM(status='approved') allsales, SUM(status='pending') pend, SUM(status='refused') refused,
-                 SUM(CASE WHEN status='approved' THEN gross_cents ELSE 0 END) gross, SUM(CASE WHEN status='approved' THEN net_cents ELSE 0 END) net,
+                 SUM(CASE WHEN status='approved' THEN gross_cents ELSE 0 END) gross, SUM(CASE WHEN status='approved' THEN margin_cents ELSE 0 END) net,
                  SUM(CASE WHEN status='pending' THEN gross_cents ELSE 0 END) pendv
                FROM orders WHERE ad_id IS NOT NULL AND is_test=0 AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ?1 AND ?2 GROUP BY ad_id),
          ids AS (SELECT ad_id FROM s UNION SELECT ad_id FROM v)
@@ -164,14 +212,12 @@ export async function fatigue(env, today) {
  * custo do produto e reembolso). É o CPA máximo para não ter prejuízo.
  */
 export async function breakevens(env, offers) {
-  const { results } = await env.DB.prepare(`SELECT offer_id, SUM(kind='main') main, SUM(net_cents) net, SUM(gross_cents) gross FROM orders
-    WHERE status='approved' AND is_test=0 AND created_at >= datetime('now','-30 days') AND offer_id IS NOT NULL GROUP BY offer_id`).all();
+  const { results } = await env.DB.prepare(`SELECT offer_id, SUM(kind='main') main, SUM(margin_cents) margin FROM orders
+    WHERE status='approved' AND is_test=0 AND created_at >= ? AND offer_id IS NOT NULL GROUP BY offer_id`).bind(new Date(Date.now() - 30 * DAY).toISOString()).all();
   const map = new Map();
   for (const o of offers) {
     const r = results.find((x) => x.offer_id === o.id);
-    if (!r || !r.main) { map.set(o.id, null); continue; }
-    const perSale = (r.net - r.gross * (o.product_cost_pct + o.tax_pct + o.refund_pct) / 100) / r.main;
-    map.set(o.id, Math.max(0, Math.round(perSale)));
+    map.set(o.id, r && r.main ? Math.max(0, Math.round(r.margin / r.main)) : null);
   }
   return map;
 }

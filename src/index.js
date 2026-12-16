@@ -3,11 +3,12 @@ import { handleOrderWebhook } from "./orders.js";
 import { handleEvent } from "./events.js";
 import { syncMeta, syncFx, purge } from "./meta.js";
 import { TRACKER_JS } from "./tracker.js";
-import { saveOffer, deleteOffer, saveExpense, deleteExpense, saveConfig, toggleTheme, sameOrigin, savePixel, deletePixel, createToken, deleteToken } from "./actions.js";
+import { saveExpense, deleteExpense, saveConfig, toggleTheme, sameOrigin, savePixel, deletePixel, createToken, deleteToken, saveProduct, editOffer, saveTaxes } from "./actions.js";
 import { pixelScript } from "./pixels.js";
 import * as P from "./pages.js";
+import * as P2 from "./pages2.js";
 
-const PAGES = { "/": P.geral, "/ofertas": P.ofertasPage, "/trafego": P.trafego, "/criativos": P.criativos, "/financeiro": P.financeiro, "/tracking": P.tracking, "/testes": P.testes, "/config": P.config };
+const PAGES = { "/": P.geral, "/vendas": P2.vendas, "/otimizar": P2.otimizar, "/ofertas": P2.ofertasPage, "/trafego": P.trafego, "/criativos": P.criativos, "/financeiro": P.financeiro, "/tracking": P.tracking, "/testes": P.testes, "/config": P.config };
 
 const COOKIE = "lf_s";
 
@@ -43,8 +44,9 @@ export default {
     if (!(await isAuthed(req, env))) return notFound();
     if (req.method === "GET" && PAGES[path]) return PAGES[path](req, env, url);
     if (req.method === "POST") {
-      if (path === "/ofertas") return saveOffer(req, env);
-      if (path === "/ofertas/apagar") return deleteOffer(req, env);
+      if (path === "/produtos") return saveProduct(req, env);
+      if (path === "/ofertas/editar") return editOffer(req, env);
+      if (path === "/taxas") return saveTaxes(req, env);
       if (path === "/despesas") return saveExpense(req, env);
       if (path === "/despesas/apagar") return deleteExpense(req, env);
       if (path === "/config") return saveConfig(req, env);

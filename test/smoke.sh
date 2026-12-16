@@ -10,9 +10,6 @@ check() { if [[ "$2" == *"$3"* ]]; then echo "OK   $1"; else echo "FALHOU $1 -> 
 check "sem cookie dá 404" "$(curl -s -o /dev/null -w '%{http_code}' $B/)" 404
 check "chave errada dá 404" "$(curl -s -o /dev/null -w '%{http_code}' "$B/entrar?k=x")" 404
 check "entrar" "$(curl -s -c $CK -o /dev/null -w '%{http_code}' "$B/entrar?k=teste-painel")" 302
-check "cadastrar oferta" "$(curl -s -b $CK -o /dev/null -w '%{http_code}' -H "Origin: $B" -X POST $B/ofertas \
-  --data-urlencode "name=Cobre-leito" --data-urlencode "product_keywords=kit cobre leito,kit-,upsell-" \
-  --data-urlencode "campaign_keywords=cobre" --data-urlencode "main_keywords=kit cobre leito")" 303
 check "script t.js" "$(curl -s $B/t.js | head -c 40)" "function"
 
 AD="Criativo%201%7C120200000002001"; CAMP="TESTE%201%7C120200000009001"; SET="Conjunto%20A%7C120200000001001"
@@ -29,7 +26,13 @@ check "upsell herda origem pelo e-mail" "$(post '{"orderId":"bm_up1","platform":
 check "webhook com chave errada dá 404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$B/api/orders?k=nope" -d '{}')" 404
 check "cron" "$(curl -s -o /dev/null -w '%{http_code}' "$B/__scheduled?cron=*/15+*+*+*+*")" 200
 sleep 2
-check "aba Ofertas" "$(curl -s -b $CK $B/ofertas)" "Cobre-leito"
+check "oferta criada sozinha pela loja" "$(curl -s -b $CK $B/ofertas)" "BellaMaison"
+check "principal detectado" "$(curl -s -b $CK $B/ofertas | tr -d '\n' | grep -o 'Kit Cobre Leito Queen</b><br><span class="rtag r-[a-z]*' | head -1)" "r-main"
+check "order bump detectado" "$(curl -s -b $CK $B/ofertas | tr -d '\n' | grep -o 'Fronhas</b><br><span class="rtag r-[a-z]*' | head -1)" "r-bump"
+check "upsell detectado (pedido separado)" "$(curl -s -b $CK $B/ofertas | tr -d '\n' | grep -o '4 travesseiros + 4 fronhas</b><br><span class="rtag r-[a-z]*' | head -1)" "r-upsell"
+check "aba Vendas" "$(curl -s -b $CK "$B/vendas?p=tudo")" "pedido de upsell"
+check "aba Otimizar" "$(curl -s -o /dev/null -w '%{http_code}' -b $CK $B/otimizar)" 200
+check "taxas salvas" "$(curl -s -b $CK -o /dev/null -w '%{http_code}' -H "Origin: $B" -X POST $B/taxas --data-urlencode "tax_pct=6" --data-urlencode "gw_pct=3,99" --data-urlencode "gw_fixed=1,00")" 303
 check "aba Geral" "$(curl -s -b $CK "$B/?p=7d")" "Lucro líquido"
 for a in trafego criativos financeiro tracking testes config; do check "aba $a" "$(curl -s -o /dev/null -w '%{http_code}' -b $CK $B/$a)" 200; done
 check "troca parcial" "$(curl -s -b $CK -H 'x-partial: 1' $B/trafego | head -1)" "Tráfego · Letalfy"
