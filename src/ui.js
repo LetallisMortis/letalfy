@@ -1,5 +1,5 @@
 // Layout, estilo e componentes do painel (HTML no servidor, quase nada de JS).
-export const VERSION = "2.0.0";
+export const VERSION = "2.1.0";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export const brl = (c, dec = true) => c == null ? "—" : (Number(c) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL", minimumFractionDigits: dec ? 2 : 0, maximumFractionDigits: dec ? 2 : 0 });
@@ -23,7 +23,7 @@ export const icon = (n, s = 20) => `<svg width="${s}" height="${s}" viewBox="0 0
 
 export const NAV = [
   ["/", "geral", "Geral"], ["/ofertas", "ofertas", "Ofertas"], ["/trafego", "trafego", "Tráfego"], ["/criativos", "criativos", "Criativos"],
-  ["/financeiro", "financeiro", "Financeiro"], ["/tracking", "tracking", "Tracking"], ["/testes", "testes", "Testes"], ["/config", "config", "Ajustes"],
+  ["/financeiro", "financeiro", "Financeiro"], ["/tracking", "tracking", "Tracking"], ["/testes", "testes", "Testes"], ["/config", "config", "Integrações"],
 ];
 
 const CSS = `
@@ -102,6 +102,9 @@ form.f input,form.f select{background:var(--panel2);border:1px solid var(--line)
 .chart{width:100%;height:220px}.chart text{fill:var(--mut);font-size:11px}
 .legend{display:flex;gap:14px;font-size:12.5px;color:var(--mut);flex-wrap:wrap}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
 .loading main{opacity:.55;transition:opacity .15s}
+details>summary{list-style:none;cursor:pointer}details>summary::-webkit-details-marker{display:none}
+form.f h3{font-size:14px;color:var(--mut)}
+form.f select,form.f input{width:100%;min-width:0}.grid>*{min-width:0}.code{max-width:100%}
 @media (max-width:1100px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:1fr}}
 @media (max-width:760px){
  .side{position:fixed;bottom:0;top:auto;left:0;right:0;height:auto;width:auto;flex-direction:row;padding:6px 6px calc(6px + env(safe-area-inset-bottom));border-right:0;border-top:1px solid var(--line);z-index:20;overflow-x:auto}
@@ -210,3 +213,4 @@ export function hoursChart(hours) {
   return `<svg class="chart" style="height:150px" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Vendas por hora">
   ${hours.map((n, i) => `<rect x="${10 + i * bw + 3}" y="${H - 22 - (n / max) * (H - 32)}" width="${bw - 6}" height="${(n / max) * (H - 32)}" rx="4" fill="var(--acc)" opacity="${n ? 0.9 : 0.15}"><title>${i}h: ${n} venda(s)</title></rect>${i % 3 === 0 ? `<text x="${10 + i * bw + bw / 2}" y="${H - 6}" text-anchor="middle">${String(i).padStart(2, "0")}h</text>` : ""}`).join("")}</svg>`;
 }
+

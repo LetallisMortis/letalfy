@@ -3,7 +3,8 @@ import { handleOrderWebhook } from "./orders.js";
 import { handleEvent } from "./events.js";
 import { syncMeta, syncFx, purge } from "./meta.js";
 import { TRACKER_JS } from "./tracker.js";
-import { saveOffer, deleteOffer, saveExpense, deleteExpense, saveConfig, toggleTheme, sameOrigin } from "./actions.js";
+import { saveOffer, deleteOffer, saveExpense, deleteExpense, saveConfig, toggleTheme, sameOrigin, savePixel, deletePixel, createToken, deleteToken } from "./actions.js";
+import { pixelScript } from "./pixels.js";
 import * as P from "./pages.js";
 
 const PAGES = { "/": P.geral, "/ofertas": P.ofertasPage, "/trafego": P.trafego, "/criativos": P.criativos, "/financeiro": P.financeiro, "/tracking": P.tracking, "/testes": P.testes, "/config": P.config };
@@ -24,7 +25,9 @@ export default {
     // Público
     if (path === "/t.js") return new Response(TRACKER_JS, { headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=3600" } });
     if (path === "/api/ev") return req.method === "POST" || req.method === "OPTIONS" ? handleEvent(req, env, ctx) : notFound();
-    if (path === "/api/orders" && req.method === "POST") return handleOrderWebhook(req, env);
+    if ((path === "/api/orders" || path === "/api-credentials/orders") && req.method === "POST") return handleOrderWebhook(req, env, ctx);
+    const pm = path.match(/^\/p\/([a-f0-9]{16})\.js$/);
+    if (pm && req.method === "GET") return pixelScript(env, pm[1]);
 
     // Entrar: /entrar?k=CHAVE vira cookie de 1 ano
     if (path === "/entrar") {
@@ -46,6 +49,10 @@ export default {
       if (path === "/despesas/apagar") return deleteExpense(req, env);
       if (path === "/config") return saveConfig(req, env);
       if (path === "/tema") return toggleTheme(req);
+      if (path === "/pixels") return savePixel(req, env);
+      if (path === "/pixels/apagar") return deletePixel(req, env);
+      if (path === "/tokens") { const r = await createToken(req, env); return r instanceof Response ? r : P.config(req, env, new URL("/config?aba=api", url), r); }
+      if (path === "/tokens/apagar") return deleteToken(req, env);
       if (path === "/sair") return new Response(null, { status: 303, headers: { location: "/entrar", "set-cookie": `${COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax` } });
       if (path === "/api/sync") {
         if (!sameOrigin(req)) return new Response("Forbidden", { status: 403 });

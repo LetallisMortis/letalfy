@@ -1,3 +1,5 @@
+import { encrypt, randomHex } from "./crypto.js";
+import { sha256Hex } from "./util.js";
 // Formulários do painel (POST). Todos conferem a origem e voltam para a página certa.
 const back = (to) => new Response(null, { status: 303, headers: { location: to } });
 export function sameOrigin(req) {
@@ -54,4 +56,60 @@ export function toggleTheme(req) {
   const ref = req.headers.get("referer"); let to = "/";
   try { const u = new URL(ref); if (u.origin === new URL(req.url).origin) to = u.pathname + u.search; } catch {}
   return new Response(null, { status: 303, headers: { location: to, "set-cookie": `lf_theme=${light ? "dark" : "light"}; Max-Age=31536000; Path=/; Secure; SameSite=Lax` } });
+}
+
+// ---------- Pixels ----------
+
+export async function savePixel(req, env) {
+  if (!sameOrigin(req)) return forbid();
+  const f = await req.formData(); const { t } = field(f);
+  const id = /^[a-f0-9]{16}$/.test(t("id")) ? t("id") : null;
+  const pixelId = t("pixel_id").replace(/\D/g, "");
+  if (!t("name") || !/^\d{6,20}$/.test(pixelId)) return new Response("Preencha o nome e o ID do pixel (só números)", { status: 400 });
+  const token = String(f.get("token") || "").trim();
+  if (token && !/^[A-Za-z0-9_-]{20,600}$/.test(token)) return new Response("Token da API de Conversões inválido", { status: 400 });
+  const pick = (k, allowed, d) => (allowed.includes(t(k)) ? t(k) : d);
+  const vals = [
+    t("name", 80), pixelId, Number(t("offer_id")) || null, t("products"),
+    f.get("browser_pixel") ? 1 : 0, pick("ic_mode", ["off", "auto", "text"], "auto"), t("ic_texts"), t("checkout_urls") || "checkout",
+    pick("purchase_mode", ["approved", "approved_pending"], "approved"), pick("value_mode", ["gross", "net"], "gross"),
+    f.get("send_ip") ? 1 : 0, f.get("enabled") ? 1 : 0,
+  ];
+  const enc = token ? await encrypt(env, token) : null;
+  if (id) {
+    await env.DB.prepare(`UPDATE pixels SET name=?, pixel_id=?, offer_id=?, products=?, browser_pixel=?, ic_mode=?, ic_texts=?, checkout_urls=?,
+      purchase_mode=?, value_mode=?, send_ip=?, enabled=?, token_enc=COALESCE(?, token_enc) WHERE id=?`).bind(...vals, enc, id).run();
+  } else {
+    await env.DB.prepare(`INSERT INTO pixels (name, pixel_id, offer_id, products, browser_pixel, ic_mode, ic_texts, checkout_urls,
+      purchase_mode, value_mode, send_ip, enabled, token_enc, id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(...vals, enc, randomHex(8)).run();
+  }
+  return back("/config?aba=pixels");
+}
+
+export async function deletePixel(req, env) {
+  if (!sameOrigin(req)) return forbid();
+  const id = String((await req.formData()).get("id") || "");
+  if (/^[a-f0-9]{16}$/.test(id)) await env.DB.batch([
+    env.DB.prepare("DELETE FROM pixels WHERE id=?").bind(id),
+    env.DB.prepare("DELETE FROM capi_sent WHERE pixel=?").bind(id),
+  ]);
+  return back("/config?aba=pixels");
+}
+
+// ---------- Credenciais de API ----------
+/** Cria a credencial e devolve o token uma única vez (não fica salvo em texto, só o hash). */
+export async function createToken(req, env) {
+  if (!sameOrigin(req)) return forbid();
+  const name = String((await req.formData()).get("name") || "").trim().slice(0, 60);
+  if (!name) return new Response("Dê um nome à credencial", { status: 400 });
+  const token = `lf_${randomHex(20)}`;
+  await env.DB.prepare("INSERT INTO api_tokens (id, name, token_hash) VALUES (?,?,?)").bind(randomHex(6), name, await sha256Hex(`tok:${token}`)).run();
+  return { name, token };
+}
+
+export async function deleteToken(req, env) {
+  if (!sameOrigin(req)) return forbid();
+  const id = String((await req.formData()).get("id") || "");
+  if (/^[a-f0-9]{12}$/.test(id)) await env.DB.prepare("DELETE FROM api_tokens WHERE id=?").bind(id).run();
+  return back("/config?aba=api");
 }

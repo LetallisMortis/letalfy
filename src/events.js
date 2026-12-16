@@ -1,4 +1,5 @@
 import { sha256Hex, nowIso, localDate, idFromUtm, fbclidFromFbc, clip, setHealth } from "./util.js";
+import { getPixel, pixelBrowserEvent } from "./pixels.js";
 
 const META_ASNS = new Set([32934, 63293, 54115]);
 const BOT_UA = /bot|crawl|spider|slurp|facebookexternalhit|facebookcatalog|headless|lighthouse|pagespeed|preview|inspectiontool|ahrefs|semrush|python-requests|curl\/|wget/i;
@@ -106,21 +107,30 @@ export async function handleEvent(req, env, ctx) {
       idFromUtm(p.get("utm_campaign")), idFromUtm(p.get("utm_medium")), adId,
       clip(cf.country, 2), clip(cf.regionCode, 10), isPage ? 1 : 0, hasUtm ? 1 : 0,
     ),
+    env.DB.prepare("UPDATE visits SET ua=? WHERE visitor_id=?").bind(clip(ua, 400), vid),
     env.DB.prepare("INSERT INTO events (visitor_id, name, event_id, host, path, ad_id, source, at) VALUES (?,?,?,?,?,?,?,?)")
       .bind(vid, name, clip(b.eid, 80), url.host, clip(url.pathname, 200), adId || existing?.ad_id || null, sourceOf(adId, b.r), now),
   ]);
 
-  if (b.capi && b.px && CAPI_EVENTS.has(name) && /^\d{6,20}$/.test(String(b.px))) {
+  const user = {
+    vid, ua, ip: req.headers.get("cf-connecting-ip"), fbp: clip(b.fbp, 120), fbc: clip(b.fbc, 300),
+    country: cf.country, region: cf.regionCode, host: url.host,
+  };
+  const ev = {
+    name, eventId: clip(b.eid, 80), url: url.toString(),
+    customData: b.cd && typeof b.cd === "object" ? { value: Number(b.cd.value) || undefined, currency: b.cd.currency ? String(b.cd.currency).slice(0, 3) : undefined } : null,
+  };
+  const mark = (ok) => (ok !== null && b.eid
+    ? env.DB.prepare("UPDATE events SET capi=? WHERE visitor_id=? AND event_id=?").bind(ok ? 1 : 0, vid, String(b.eid).slice(0, 80)).run()
+    : null);
+  if (b.pc && CAPI_EVENTS.has(name)) {
+    // Pixel cadastrado no painel (/p/<id>.js): token guardado no banco
     ctx.waitUntil((async () => {
-      const ok = await sendCapi(env, String(b.px), {
-        name, eventId: clip(b.eid, 80), url: url.toString(),
-        customData: b.cd && typeof b.cd === "object" ? { value: Number(b.cd.value) || undefined, currency: b.cd.currency ? String(b.cd.currency).slice(0, 3) : undefined } : null,
-      }, {
-        vid, ua, ip: req.headers.get("cf-connecting-ip"), fbp: clip(b.fbp, 120), fbc: clip(b.fbc, 300),
-        country: cf.country, region: cf.regionCode, host: url.host,
-      });
-      if (ok !== null && b.eid) await env.DB.prepare("UPDATE events SET capi=? WHERE visitor_id=? AND event_id=?").bind(ok, vid, String(b.eid).slice(0, 80)).run();
+      const pixel = await getPixel(env, String(b.pc));
+      if (pixel?.enabled && pixel.token_enc) await mark(await pixelBrowserEvent(env, pixel, ev, user));
     })());
+  } else if (b.capi && b.px && CAPI_EVENTS.has(name) && /^\d{6,20}$/.test(String(b.px))) {
+    ctx.waitUntil((async () => { await mark(await sendCapi(env, String(b.px), ev, user)); })());
   }
   return done();
 }

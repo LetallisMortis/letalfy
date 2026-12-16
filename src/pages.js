@@ -287,17 +287,84 @@ export async function testes(req, env, url) {
   return page(req, { title: "Testes", active: "testes", body, url });
 }
 
-// ---------------- Configurações ----------------
-export async function config(req, env, url) {
+// ---------------- Ajustes: pixels, credenciais de API, contas de anúncio ----------------
+const sel = (name, opts, cur) => `<select name="${name}">${opts.map(([v, l]) => `<option value="${v}" ${String(cur) === String(v) ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+const chk = (name, on, label) => `<label style="display:flex;gap:10px;align-items:center;flex-direction:row;color:var(--txt)"><input type="checkbox" name="${name}" value="1" ${on ? "checked" : ""} style="width:20px;height:20px;min-height:0"> ${label}</label>`;
+
+function pixelForm(p, offers) {
+  const v = p || { ic_mode: "auto", checkout_urls: "checkout", purchase_mode: "approved", value_mode: "gross", send_ip: 1, browser_pixel: 1, enabled: 1 };
+  return `<form class="f" method="post" action="/pixels" autocomplete="off">${p ? `<input type="hidden" name="id" value="${esc(p.id)}">` : ""}
+  <div class="grid g2" style="gap:10px"><label>Nome<input name="name" required maxlength="80" value="${esc(v.name || "")}" placeholder="Cobre-leito"></label>
+  <label>ID do pixel da Meta<input name="pixel_id" required inputmode="numeric" value="${esc(v.pixel_id || "")}" placeholder="1559361762633748"></label></div>
+  <label>Token da API de Conversões ${p ? "(deixe vazio para manter o atual)" : ""}<input name="token" type="password" autocomplete="new-password" placeholder="${p?.token_enc ? "•••••••• guardado" : "Gerenciador de Eventos › Configurações › Gerar token"}"></label>
+  <div class="grid g2" style="gap:10px"><label>Oferta${sel("offer_id", [["", "Qualquer"], ...offers.map((o) => [o.id, esc(o.name)])], v.offer_id ?? "")}</label>
+  <label>Produtos (vazio = qualquer)<input name="products" value="${esc(v.products || "")}" placeholder="cobre leito, travesseiro"></label></div>
+  <h3 style="margin:8px 0 0">Initiate Checkout</h3>
+  <div class="grid g2" style="gap:10px"><label>Envio${sel("ic_mode", [["auto", "Automático (botão de compra ou link do checkout)"], ["text", "Só botões com o texto abaixo"], ["off", "Desabilitado"]], v.ic_mode)}</label>
+  <label>Texto do botão de compra<input name="ic_texts" value="${esc(v.ic_texts || "")}" placeholder="comprar agora, finalizar compra"></label></div>
+  <label>Endereço do checkout (link ou caminho da página)<input name="checkout_urls" value="${esc(v.checkout_urls || "")}" placeholder="/checkout, pay.kiwify.com.br"></label>
+  <h3 style="margin:8px 0 0">Purchase</h3>
+  <div class="grid g2" style="gap:10px"><label>Quando enviar${sel("purchase_mode", [["approved", "Apenas vendas aprovadas"], ["approved_pending", "Aprovadas e Pix gerado"]], v.purchase_mode)}</label>
+  <label>Valor${sel("value_mode", [["gross", "Valor da venda"], ["net", "Valor que você recebe"]], v.value_mode)}</label></div>
+  ${chk("browser_pixel", v.browser_pixel, "Carregar o Pixel no navegador também (desmarque se a página já tem o Pixel)")}
+  ${chk("send_ip", v.send_ip, "Enviar IP do cliente (melhora a correspondência)")}
+  ${chk("enabled", v.enabled, "Ativo")}
+  <button class="btn">${p ? "Salvar alterações" : "Adicionar pixel"}</button></form>`;
+}
+
+async function pixelsTab(env, origin, offers) {
+  const { results: px } = await env.DB.prepare("SELECT * FROM pixels ORDER BY created_at").all();
+  const { results: log } = await env.DB.prepare("SELECT pixel, event, SUM(ok) ok, SUM(err) err, SUM(value_cents) v, MAX(CASE WHEN err>0 THEN last_error END) e, SUM(CASE WHEN day=date('now','-3 hours') THEN ok END) hoje FROM pixel_log WHERE day >= date('now','-3 hours','-6 days') GROUP BY pixel, event").all();
+  const st = (id, ev) => log.find((l) => l.pixel === id && l.event === ev) || {};
+  const cards = px.map((p) => {
+    const pv = st(p.id, "PageView"), ic = st(p.id, "InitiateCheckout"), pu = st(p.id, "Purchase");
+    const errs = [pv, ic, pu].filter((x) => x.err);
+    return `<div class="card"><h3><span style="color:var(--txt);font-size:16px">${esc(p.name)}</span>${p.enabled ? (p.token_enc ? badge("ativo", "good") : badge("sem token", "warn")) : badge("desativado")}</h3>
+    <p class="mut" style="margin:0 0 10px;font-size:13px">Pixel ${esc(p.pixel_id)} · ${p.offer_id ? esc(offers.find((o) => o.id === p.offer_id)?.name || "oferta") : "qualquer oferta"} · IC ${p.ic_mode === "off" ? "desligado" : p.ic_mode === "text" ? "por texto" : "automático"} · Purchase ${p.purchase_mode === "approved" ? "só aprovadas" : "aprovadas e Pix gerado"}</p>
+    <div class="grid g3" style="gap:8px;font-size:13.5px"><div><span class="mut">PageView 7d</span><br><b>${num(pv.ok || 0)}</b></div><div><span class="mut">IC 7d</span><br><b>${num(ic.ok || 0)}</b></div><div><span class="mut">Purchase 7d</span><br><b>${num(pu.ok || 0)}</b> <small class="mut">${brl(pu.v || 0)}</small></div></div>
+    ${errs.length ? `<p class="negv" style="font-size:13px">${errs.reduce((t, x) => t + x.err, 0)} erro(s): ${esc(errs.find((x) => x.e)?.e || "")}</p>` : ""}
+    <p class="mut" style="font-size:13px;margin:12px 0 4px">Cole no &lt;head&gt; da página (no lugar do script do pixel da Utmify):</p>
+    <div class="code">&lt;script src="${origin}/p/${p.id}.js" async&gt;&lt;/script&gt;</div>
+    <details style="margin-top:10px"><summary class="btn ghost sm" style="display:inline-flex">Editar</summary><div style="margin-top:12px">${pixelForm(p, offers)}
+    <form method="post" action="/pixels/apagar" style="margin-top:8px"><input type="hidden" name="id" value="${p.id}"><button class="btn ghost sm" onclick="return confirm('Apagar o pixel ${esc(p.name)}?')">Apagar pixel</button></form></div></details></div>`;
+  }).join("");
+  return `<div class="grid g2">${cards}<div class="card"><h3>Adicionar pixel</h3>${pixelForm(null, offers)}
+  <p class="mut" style="font-size:12.5px">O token fica criptografado no banco e nunca vai para a página. O Purchase sai pelo servidor quando a venda chega pelo webhook (só vendas recentes: reenvio de histórico não dispara evento).</p></div></div>`;
+}
+
+async function apiTab(env, origin, created) {
+  const { results: toks } = await env.DB.prepare("SELECT * FROM api_tokens ORDER BY created_at").all();
+  const fmt = (d) => d ? new Date(d.replace(" ", "T") + (d.includes("Z") ? "" : "Z")).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "nunca";
+  return `${created ? `<div class="card" style="border-color:var(--acc);margin-bottom:14px"><h3 style="color:var(--acc)">Credencial "${esc(created.name)}" criada: copie agora, ela não aparece de novo</h3><div class="code">${esc(created.token)}</div></div>` : ""}
+  <div class="grid g2"><div class="card"><h3>Como o checkout manda as vendas</h3><p class="mut" style="margin-top:0">Mesmo formato da API da Utmify. No checkout, troque só o endereço e o token:</p>
+  <div class="code">POST ${origin}/api-credentials/orders
+header  x-api-token: &lt;sua credencial&gt;</div>
+  <p class="mut" style="font-size:13px">Para reenviar vendas antigas sem disparar eventos no pixel, mande <b>"backfill": true</b> no JSON. Campos extras aceitos: fbc, fbp, visitorId, eventId, customer.userAgent.</p></div>
+  <div class="card"><h3>Credenciais de API</h3><div class="list">${toks.map((t) => `<div class="it"><div><b>${esc(t.name)}</b><br><small class="mut">criada ${fmt(t.created_at)} · último uso ${fmt(t.last_used_at)}</small></div><form method="post" action="/tokens/apagar"><input type="hidden" name="id" value="${t.id}"><button class="btn ghost sm" onclick="return confirm('Apagar a credencial ${esc(t.name)}? O checkout que usa ela para de enviar vendas.')">Apagar</button></form></div>`).join("") || `<div class="empty">Nenhuma credencial ainda.</div>`}</div>
+  <form class="f" method="post" action="/tokens" style="margin-top:12px"><label>Nome<input name="name" required maxlength="60" placeholder="Bella Maison (Lovable)"></label><button class="btn">Criar credencial</button></form></div></div>`;
+}
+
+async function contasTab(env) {
+  const acc = (await env.DB.prepare("SELECT value FROM settings WHERE key='meta_accounts'").first())?.value || "";
+  let seen = [];
+  try { seen = JSON.parse((await env.DB.prepare("SELECT value FROM settings WHERE key='meta_seen'").first())?.value || "[]"); } catch {}
+  const { results: spent } = await env.DB.prepare("SELECT account_id, MIN(date) de, SUM(spend_cents) s FROM meta_insights GROUP BY account_id").all();
+  return `<div class="grid g2"><div class="card"><h3>Contas que o Letalfy enxerga</h3><div class="list">${seen.map((a) => { const sp = spent.find((x) => x.account_id === a.id); return `<div class="it"><div><b>${esc(a.name)}</b><br><small class="mut">${esc(a.id)} · ${a.status === 1 ? "ativa" : "desativada"}${sp ? ` · dados desde ${sp.de.split("-").reverse().join("/")}` : ""}</small></div><b>${sp ? brl(sp.s) : "—"}</b></div>`; }).join("") || `<div class="empty">Nenhuma conta ainda.</div>`}</div>
+  <p class="mut" style="font-size:13px">Falta conta? No Gerenciador de Negócios: Configurações › Usuários do sistema › Letalfy › Atribuir ativos › Contas de anúncio, e marque cada conta. Ela aparece aqui em até 15 minutos, com 90 dias de histórico.</p></div>
+  <div class="card"><h3>Filtrar contas</h3><form class="f" method="post" action="/config"><label>Puxar só estas contas (IDs separados por vírgula; vazio = todas)<input name="meta_accounts" value="${esc(acc)}"></label><button class="btn">Salvar</button></form></div></div>`;
+}
+
+export async function config(req, env, url, created = null) {
   const { period, offers } = await base(env, url);
   const origin = url.origin;
-  const acc = (await env.DB.prepare("SELECT value FROM settings WHERE key='meta_accounts'").first())?.value || "";
-  const { results: accounts } = await env.DB.prepare("SELECT DISTINCT account_id FROM meta_insights").all();
-  const body = `${topbar(url, "Configurações", period, offers, { periods: false, offerFilter: false })}
-  <div class="grid g2"><div class="card"><h3>Script da página de vendas</h3><p class="mut" style="margin-top:0">Cole no &lt;head&gt; da página. Em página que já tem Pixel e API de Conversões (como o site do cobre-leito), deixe data-pixel e data-capi em 0.</p>
-    <div class="code">&lt;script src="${origin}/t.js" data-px="ID_DO_PIXEL" data-pixel="1" data-capi="1" data-checkout="checkout" async&gt;&lt;/script&gt;</div></div>
-  <div class="card"><h3>Webhook de vendas</h3><p class="mut" style="margin-top:0">Mesmo formato da API da Utmify. Troque CHAVE pela sua INGEST_KEY.</p><div class="code">POST ${origin}/api/orders?k=CHAVE</div></div>
-  <div class="card"><h3>Contas de anúncio</h3><form class="f" method="post" action="/config"><label>Puxar só estas contas (IDs separados por vírgula; vazio = todas)<input name="meta_accounts" value="${esc(acc)}" placeholder="${esc(accounts.map((a) => a.account_id).join(", "))}"></label><button class="btn">Salvar</button></form></div>
-  <div class="card"><h3>Sessão</h3><p class="mut" style="margin-top:0">Versão ${esc((await import("./ui.js")).VERSION)}</p><form method="post" action="/sair"><button class="btn ghost">Sair deste aparelho</button></form></div></div>`;
-  return page(req, { title: "Configurações", active: "config", body, url });
+  const aba = created ? "api" : (url.searchParams.get("aba") || "pixels");
+  const tabs = [["pixels", "Pixels"], ["api", "Webhooks e API"], ["contas", "Contas de anúncio"], ["sessao", "Sessão"]];
+  let inner;
+  if (aba === "api") inner = await apiTab(env, origin, created);
+  else if (aba === "contas") inner = await contasTab(env);
+  else if (aba === "sessao") inner = `<div class="card"><h3>Sessão</h3><p class="mut" style="margin-top:0">Versão ${esc((await import("./ui.js")).VERSION)}</p><form method="post" action="/sair"><button class="btn ghost">Sair deste aparelho</button></form></div>`;
+  else inner = await pixelsTab(env, origin, offers);
+  const body = `${topbar(url, "Integrações", period, offers, { periods: false, offerFilter: false })}
+  <div class="tabs2">${tabs.map(([k, l]) => `<a class="chip ${aba === k ? "on" : ""}" data-nav href="/config?aba=${k}">${l}</a>`).join("")}</div>${inner}`;
+  return page(req, { title: "Integrações", active: "config", body, url });
 }

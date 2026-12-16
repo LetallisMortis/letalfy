@@ -51,16 +51,22 @@ export async function syncMeta(env, { days = 3 } = {}) {
         if (!seenAcc.has(a.account_id)) { seenAcc.add(a.account_id); accounts.push({ ...a, token: tk }); }
       }
     }
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('meta_seen', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(JSON.stringify(accounts.map((a) => ({ id: String(a.account_id), name: a.name, status: a.account_status })))).run();
     if (wanted) { const set = new Set(wanted.split(",").map((s) => s.trim().replace(/^act_/, ""))); accounts = accounts.filter((a) => set.has(String(a.account_id))); }
-    const any = await env.DB.prepare("SELECT 1 FROM meta_insights LIMIT 1").first();
-    const span = any ? days : 30;
-    const until = localDate(new Date(), Number(env.TZ_OFFSET_MIN || -180));
-    const since = localDate(new Date(Date.now() - (span - 1) * 86400000), Number(env.TZ_OFFSET_MIN || -180));
+    // Conta nova ganha 90 dias de histórico (uma por rodada, para não estourar o limite de chamadas)
+    let done = [];
+    try { done = JSON.parse((await env.DB.prepare("SELECT value FROM settings WHERE key='meta_backfilled'").first())?.value || "[]"); } catch {}
+    const tz = Number(env.TZ_OFFSET_MIN || -180);
+    const until = localDate(new Date(), tz);
     const usd = await usdRate(env);
-    let rows = 0;
+    let rows = 0, backfilled = null;
 
     for (const acc of accounts) {
       const id = `act_${acc.account_id}`;
+      let span = days;
+      if (!done.includes(String(acc.account_id)) && !backfilled) { span = 90; backfilled = String(acc.account_id); }
+      const since = localDate(new Date(Date.now() - (span - 1) * 86400000), tz);
       const toBrl = (v) => acc.currency === "BRL" ? v : acc.currency === "USD" && usd ? v * usd : v;
       const ins = await gall(env, `/${id}/insights`, {
         level: "ad", time_increment: "1", time_range: { since, until }, limit: "500",
@@ -112,7 +118,11 @@ export async function syncMeta(env, { days = 3 } = {}) {
           .bind(e.id, level, now, e.daily_budget != null ? Math.round(toBrl(Number(e.daily_budget))) : null, e.effective_status));
       for (let i = 0; i < hist.length; i += 50) await env.DB.batch(hist.slice(i, i + 50));
     }
-    await setHealth(env, "meta_sync", true, `${accounts.length} conta(s), ${rows} linhas, ${since}→${until}`);
+    if (backfilled) {
+      done.push(backfilled);
+      await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('meta_backfilled', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(done)).run();
+    }
+    await setHealth(env, "meta_sync", true, `${accounts.length} conta(s), ${rows} linhas até ${until}${backfilled ? ` (histórico de 90 dias da conta ${backfilled})` : ""}`);
     return { accounts: accounts.length, rows };
   } catch (e) {
     await setHealth(env, "meta_sync", false, String(e.message || e));
@@ -166,6 +176,8 @@ export async function purge(env) {
     env.DB.prepare("DELETE FROM visits WHERE last_at < datetime('now','-120 days')"),
     env.DB.prepare("DELETE FROM webhook_seen WHERE at < datetime('now','-30 days')"),
     env.DB.prepare("DELETE FROM bot_hits WHERE day < date('now','-120 days')"),
+    env.DB.prepare("DELETE FROM capi_sent WHERE at < datetime('now','-30 days')"),
+    env.DB.prepare("DELETE FROM pixel_log WHERE day < date('now','-120 days')"),
   ]);
 }
 

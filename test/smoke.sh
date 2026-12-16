@@ -33,4 +33,23 @@ check "aba Ofertas" "$(curl -s -b $CK $B/ofertas)" "Cobre-leito"
 check "aba Geral" "$(curl -s -b $CK "$B/?p=7d")" "Lucro líquido"
 for a in trafego criativos financeiro tracking testes config; do check "aba $a" "$(curl -s -o /dev/null -w '%{http_code}' -b $CK $B/$a)" 200; done
 check "troca parcial" "$(curl -s -b $CK -H 'x-partial: 1' $B/trafego | head -1)" "Tráfego · Letalfy"
+
+# Pixel e credencial (estilo Utmify)
+check "cadastrar pixel" "$(curl -s -b $CK -o /dev/null -w '%{http_code}' -H "Origin: $B" -X POST $B/pixels \
+  --data-urlencode "name=Cobre" --data-urlencode "pixel_id=1559361762633748" --data-urlencode "token=EAAtestetokenqualquer1234567890" \
+  --data-urlencode "ic_mode=auto" --data-urlencode "checkout_urls=/checkout" --data-urlencode "purchase_mode=approved" \
+  --data-urlencode "value_mode=gross" --data-urlencode "send_ip=1" --data-urlencode "enabled=1")" 303
+PXID=$(curl -s -b $CK "$B/config?aba=pixels" | grep -o '/p/[a-f0-9]\{16\}\.js' | head -1)
+check "script do pixel" "$(curl -s "$B$PXID" | head -c 60)" "__lfcfg"
+check "token não vai para a página" "$(curl -s "$B$PXID" | grep -c EAAtestetoken)" 0
+TOK=$(curl -s -b $CK -H "Origin: $B" -X POST $B/tokens --data-urlencode "name=Lovable" | grep -o 'lf_[a-f0-9]\{40\}' | head -1)
+check "credencial criada" "$TOK" "lf_"
+NOW=$(date -u +"%Y-%m-%d %H:%M:%S")
+ORD2='{"orderId":"bm_px1","platform":"BellaMaison","paymentMethod":"pix","status":"paid","createdAt":"'$NOW'","approvedDate":"'$NOW'","customer":{"name":"Joana Lima","email":"j@x.com","phone":"11988887777","ip":"200.1.2.3"},"products":[{"id":"kit-1","name":"Kit Cobre Leito","quantity":1,"priceInCents":9990}],"trackingParameters":{"utm_content":"Ad|120200000002001"},"commission":{"totalPriceInCents":9990}}'
+check "webhook igual Utmify com x-api-token" "$(curl -s -X POST $B/api-credentials/orders -H "x-api-token: $TOK" -H 'content-type: application/json' -d "$ORD2")" '"status":"approved"'
+check "token errado dá 404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/api-credentials/orders -H "x-api-token: lf_errado" -d "$ORD2")" 404
+OLD='{"orderId":"bm_old1","platform":"BellaMaison","paymentMethod":"pix","status":"paid","createdAt":"2026-11-25 12:00:00","approvedDate":"2026-11-25 12:05:00","backfill":true,"customer":{"email":"o@x.com"},"products":[{"id":"kit-1","name":"Kit Cobre Leito","quantity":1,"priceInCents":8990}],"trackingParameters":{},"commission":{"totalPriceInCents":8990}}'
+check "histórico entra" "$(curl -s -X POST $B/api-credentials/orders -H "x-api-token: $TOK" -H 'content-type: application/json' -d "$OLD")" '"status":"approved"'
+sleep 1
+check "Purchase só da venda nova" "$(curl -s -b $CK "$B/config?aba=pixels" | grep -o 'Purchase 7d</span><br><b>[0-9]*' | head -1)" "<b>1"
 rm -f "$CK"

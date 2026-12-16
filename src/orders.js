@@ -1,4 +1,5 @@
 import { json, sha256Hex, nowIso, cents, idFromUtm, fbclidFromFbc, clip, safeEqual, setHealth } from "./util.js";
+import { firePurchase } from "./pixels.js";
 
 const STATUS = {
   waiting_payment: "pending", pending: "pending", paid: "approved", approved: "approved",
@@ -151,13 +152,28 @@ export async function saveOrder(env, o) {
         .bind(id, it.productId, it.name, it.qty, it.price, it.role)),
   ];
   await env.DB.batch(stmts);
-  return { id, status: o.status, attribution: o.attribution, offer: offer?.name || null };
+  return { id, status: o.status, attribution: o.attribution, offer: offer?.name || null, offerId: offer?.id ?? null };
 }
 
-/** POST /api/orders?k=INGEST_KEY — formato da API da Utmify (o site do cobre-leito já monta esse JSON). */
-export async function handleOrderWebhook(req, env, platformHint) {
+/** Chave do checkout: header x-api-token (igual à Utmify) ou ?k=. Vale o INGEST_KEY ou uma credencial criada no painel. */
+async function checkKey(env, req, url) {
+  const k = (req.headers.get("x-api-token") || url.searchParams.get("k") || "").trim();
+  if (!k || k.length > 200) return null;
+  if (env.INGEST_KEY && safeEqual(k, env.INGEST_KEY)) return "principal";
+  const row = await env.DB.prepare("SELECT id, name FROM api_tokens WHERE token_hash=?").bind(await sha256Hex(`tok:${k}`)).first();
+  if (!row) return null;
+  await env.DB.prepare("UPDATE api_tokens SET last_used_at=? WHERE id=?").bind(nowIso(), row.id).run();
+  return row.name;
+}
+
+/**
+ * POST /api/orders e /api-credentials/orders — mesmo JSON da API da Utmify.
+ * Para trocar a Utmify pelo Letalfy no checkout basta trocar o endereço e o token.
+ */
+export async function handleOrderWebhook(req, env, ctx) {
   const url = new URL(req.url);
-  if (!env.INGEST_KEY || !safeEqual(url.searchParams.get("k") || "", env.INGEST_KEY)) return new Response("Not found", { status: 404 });
+  const who = await checkKey(env, req, url);
+  if (!who) return new Response("Not found", { status: 404 });
   const raw = await req.text();
   if (raw.length > 100_000) return json({ error: "too_large" }, 413);
   let body;
@@ -168,9 +184,12 @@ export async function handleOrderWebhook(req, env, platformHint) {
   if (!seen.meta.changes) return json({ ok: true, duplicate: true });
 
   const o = normalizeUtmify(body);
-  if (platformHint) o.platform = platformHint;
   if (!o.orderId) return json({ error: "missing_orderId" }, 400);
   const r = await saveOrder(env, o);
-  await setHealth(env, `webhook:${o.platform}`, true, `último pedido ${o.status}`);
+  await setHealth(env, `webhook:${o.platform}`, true, `último pedido ${o.status} (${who})`);
+  if (!r.skipped) {
+    const p = firePurchase(env, o, r, body).catch((e) => setHealth(env, "pixel:purchase", false, String(e).slice(0, 200)));
+    if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+  }
   return json({ ok: true, ...r });
 }
