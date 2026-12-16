@@ -164,7 +164,8 @@ export async function breakdowns(env, range, f) {
 /** Números por anúncio (gasto do Meta + vendas atribuídas). */
 export async function adRows(env, range, f) {
   const { results } = await env.DB.prepare(`
-    WITH s AS (SELECT ad_id, MAX(account_id) account_id, MAX(adset_id) adset_id, MAX(campaign_id) campaign_id, SUM(spend_cents) spend, SUM(impressions) imp, SUM(link_clicks) clicks, SUM(lpv) lpv, SUM(ic) ic
+    WITH s AS (SELECT ad_id, MAX(account_id) account_id, MAX(adset_id) adset_id, MAX(campaign_id) campaign_id, SUM(spend_cents) spend, SUM(impressions) imp, SUM(link_clicks) clicks, SUM(lpv) lpv, SUM(ic) ic,
+                 SUM(v3s) v3s, SUM(vthru) vthru, SUM(vp25) vp25, SUM(vp50) vp50, SUM(vp75) vp75, SUM(vp100) vp100
                FROM meta_insights WHERE ${f.spend} AND date BETWEEN ?1 AND ?2 GROUP BY ad_id),
          v AS (SELECT ad_id, MAX(adset_id) adset_id, MAX(campaign_id) campaign_id, MAX(utm_campaign) u_c, MAX(utm_medium) u_s, MAX(utm_content) u_a,
                  SUM(status='approved' AND kind='main') sales, SUM(status='approved') allsales, SUM(status='pending') pend, SUM(status='refused') refused,
@@ -175,6 +176,7 @@ export async function adRows(env, range, f) {
     SELECT ids.ad_id, COALESCE(s.adset_id, e.adset_id, v.adset_id) adset_id, COALESCE(s.campaign_id, e.campaign_id, v.campaign_id) campaign_id,
       COALESCE(s.account_id, e.account_id) account_id,
       COALESCE(s.spend,0) spend, COALESCE(s.imp,0) imp, COALESCE(s.clicks,0) clicks, COALESCE(s.lpv,0) lpv, COALESCE(s.ic,0) ic,
+      COALESCE(s.v3s,0) v3s, COALESCE(s.vthru,0) vthru, COALESCE(s.vp25,0) vp25, COALESCE(s.vp50,0) vp50, COALESCE(s.vp75,0) vp75, COALESCE(s.vp100,0) vp100,
       COALESCE(v.sales,0) sales, COALESCE(v.allsales,0) allsales, COALESCE(v.pend,0) pend, COALESCE(v.refused,0) refused,
       COALESCE(v.gross,0) gross, COALESCE(v.net,0) net, COALESCE(v.pendv,0) pendv, v.u_c, v.u_s, v.u_a,
       e.name, e.effective_status status, e.thumb, e.creative_id

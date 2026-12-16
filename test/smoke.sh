@@ -31,9 +31,11 @@ check "principal detectado" "$(curl -s -b $CK $B/ofertas | tr -d '\n' | grep -o 
 check "order bump detectado" "$(curl -s -b $CK $B/ofertas | tr -d '\n' | grep -o 'Fronhas</b><br><span class="rtag r-[a-z]*' | head -1)" "r-bump"
 check "upsell detectado (pedido separado)" "$(curl -s -b $CK $B/ofertas | tr -d '\n' | grep -o '4 travesseiros + 4 fronhas</b><br><span class="rtag r-[a-z]*' | head -1)" "r-upsell"
 check "aba Vendas" "$(curl -s -b $CK "$B/vendas?p=tudo")" "pedido de upsell"
+check "aba Público" "$(curl -s -o /dev/null -w '%{http_code}' -b $CK "$B/publico?p=30d")" 200
+check "aba Criativos (hook e body)" "$(curl -s -b $CK "$B/criativos?p=30d")" "Criativos"
 check "aba Otimizar" "$(curl -s -o /dev/null -w '%{http_code}' -b $CK $B/otimizar)" 200
 check "taxas salvas" "$(curl -s -b $CK -o /dev/null -w '%{http_code}' -H "Origin: $B" -X POST $B/taxas --data-urlencode "tax_pct=6" --data-urlencode "gw_pct=3,99" --data-urlencode "gw_fixed=1,00")" 303
-check "aba Geral" "$(curl -s -b $CK "$B/?p=7d")" "Lucro líquido"
+check "aba Geral" "$(curl -s -b $CK "$B/?p=7d")" "Funil de conversão"
 for a in trafego criativos financeiro tracking testes config; do check "aba $a" "$(curl -s -o /dev/null -w '%{http_code}' -b $CK $B/$a)" 200; done
 check "troca parcial" "$(curl -s -b $CK -H 'x-partial: 1' $B/trafego | head -1)" "Tráfego · Letalfy"
 

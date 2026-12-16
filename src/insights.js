@@ -34,6 +34,14 @@ export function suggestions(ctx) {
       out.push({ area: "Criativo", tone: "warn", title: `Trocar o criativo "${adName(a)}"`, link,
         why: `O CTR caiu de ${P(t.ctr11)} para ${P(t.ctr3)} nos últimos 3 dias: o público já cansou dele.`,
         todo: "Suba uma variação com o mesmo ângulo e um gancho novo nos 3 primeiros segundos." });
+    } else if (a.v3s && a.imp >= 3000 && a.v3s / a.imp < 0.2) {
+      out.push({ area: "Criativo", tone: "warn", title: `Hook fraco em "${adName(a)}"`, link,
+        why: `Só ${P(a.v3s / a.imp)} assistem os 3 primeiros segundos (bom é acima de 30%).`,
+        todo: "Troque só o hook (os 3 primeiros segundos) e mantenha o body. Veja em Criativos qual hook está segurando mais." });
+    } else if (a.v3s >= 1000 && a.v3s / a.imp >= 0.3 && a.vp75 / a.v3s < 0.08) {
+      out.push({ area: "Criativo", tone: "warn", title: `Body perde as pessoas em "${adName(a)}"`, link,
+        why: `O hook segura bem (${P(a.v3s / a.imp)} assistem 3 s), mas só ${P(a.vp75 / a.v3s)} chegam a 75% do vídeo.`,
+        todo: "Mantenha o hook e encurte o body: prova e oferta mais cedo, menos explicação." });
     } else if (ctr != null && a.imp >= 2000 && ctr < 0.008) {
       out.push({ area: "Criativo", tone: "warn", title: `Gancho fraco em "${adName(a)}"`, link,
         why: `CTR de ${P(ctr)} em ${a.imp.toLocaleString("pt-BR")} impressões (bom é acima de 1,2%).`,

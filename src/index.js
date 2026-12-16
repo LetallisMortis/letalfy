@@ -1,14 +1,15 @@
 import { json, notFound, sha256Hex, safeEqual, parseCookies } from "./util.js";
 import { handleOrderWebhook } from "./orders.js";
 import { handleEvent } from "./events.js";
-import { syncMeta, syncFx, purge } from "./meta.js";
+import { syncMeta, syncBreakdowns, syncFx, purge } from "./meta.js";
 import { TRACKER_JS } from "./tracker.js";
 import { saveExpense, deleteExpense, saveConfig, toggleTheme, sameOrigin, savePixel, deletePixel, createToken, deleteToken, saveProduct, editOffer, saveTaxes } from "./actions.js";
 import { pixelScript } from "./pixels.js";
 import * as P from "./pages.js";
 import * as P2 from "./pages2.js";
+import * as P3 from "./publico.js";
 
-const PAGES = { "/": P.geral, "/vendas": P2.vendas, "/otimizar": P2.otimizar, "/ofertas": P2.ofertasPage, "/trafego": P.trafego, "/criativos": P.criativos, "/financeiro": P.financeiro, "/tracking": P.tracking, "/testes": P.testes, "/config": P.config };
+const PAGES = { "/": P.geral, "/vendas": P2.vendas, "/otimizar": P2.otimizar, "/publico": P3.publico, "/ofertas": P2.ofertasPage, "/trafego": P.trafego, "/criativos": P.criativos, "/financeiro": P.financeiro, "/tracking": P.tracking, "/testes": P.testes, "/config": P.config };
 
 const COOKIE = "lf_s";
 
@@ -61,6 +62,7 @@ export default {
         await syncFx(env);
         const days = Math.min(90, Math.max(1, Number(url.searchParams.get("dias")) || 3));
         const r = await syncMeta(env, { days });
+        if (url.searchParams.get("publico") === "1" || (req.headers.get("referer") || "").includes("/publico")) r.publico = await syncBreakdowns(env, { days: Math.min(days, 30) });
         const ref = req.headers.get("referer");
         if (ref && (req.headers.get("content-type") || "").includes("form")) {
           try { const u = new URL(ref); if (u.origin === url.origin) return new Response(null, { status: 303, headers: { location: u.pathname + u.search } }); } catch {}
@@ -75,6 +77,8 @@ export default {
     ctx.waitUntil((async () => {
       await syncFx(env);
       await syncMeta(env);
+      // Público: uma vez por hora (o cron roda a cada 15 min)
+      if (new Date(event.scheduledTime).getUTCMinutes() < 15) await syncBreakdowns(env);
       await purge(env);
     })());
   },

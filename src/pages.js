@@ -1,6 +1,7 @@
-import { esc, brl, num, pct, mult, page, topbar, delta, spark, kpi, badge, dailyChart, hoursChart, icon } from "./ui.js";
+import { funnelChart, donut, ring, esc, brl, num, pct, mult, page, topbar, delta, spark, kpi, badge, dailyChart, hoursChart, icon } from "./ui.js";
 import { parsePeriod, offerCampaigns, offerFilters, summary, daily, breakdowns, adRows, entities, fatigue, breakevens, verdict, lastChanges, conversions } from "./data.js";
 import { suggestions } from "./insights.js";
+import { creativeParts } from "./creative.js";
 
 export async function base(env, url) {
   const period = parsePeriod(url);
@@ -75,45 +76,68 @@ export async function geral(req, env, url) {
   else head = "";
   const sugs = list.length ? `<div class="sugs sec">${list.slice(0, 3).map(suggestionCard).join("")}${list.length > 3 ? `<a class="sug more" data-nav data-keep href="/otimizar">Ver todas as ${list.length} sugestões →</a>` : ""}</div>` : "";
 
-  const hero = `<div class="hero ${cur.profit < 0 ? "neg" : ""}"><div class="lbl">Lucro líquido · ${period.from === period.to ? period.from.split("-").reverse().join("/") : `${period.from.split("-").reverse().join("/")} a ${period.to.split("-").reverse().join("/")}`}</div>
-    <div class="big">${brl(cur.profit)}</div><div class="row"><span>${delta(cur.profit, old.profit)} vs. período anterior</span><span>ROI ${mult(cur.roi)}</span><span>Margem ${cur.gross ? pct(cur.profit / cur.gross) : "—"}</span></div></div>`;
-
-  const kpis = `<div class="grid g4 sec">
-    ${kpi("Faturamento", brl(cur.gross), { d: delta(cur.gross, old.gross), sp: sp("gross") })}
-    ${kpi("Gasto com anúncios", brl(cur.spend), { d: delta(cur.spend, old.spend, { invert: true }), sp: spark(days.map((d) => d.spend), "#f59e0b") })}
-    ${kpi("ROAS", mult(cur.roas), { d: delta(cur.roas, old.roas) })}
-    ${kpi("Custo por venda (CPA)", brl(cur.cpa), { d: delta(cur.cpa, old.cpa, { invert: true }), hint: "Gasto ÷ vendas principais (bump e upsell não contam como venda nova)" })}
-    ${kpi("Vendas", num(cur.mainSales), { d: delta(cur.mainSales, old.mainSales), sp: sp("sales"), hint: "Pedidos principais pagos" })}
-    ${kpi("Pix pendentes", `${num(cur.pending)} <small class="mut" style="font-size:14px">${brl(cur.pendingValue)}</small>`, { d: delta(cur.pending, old.pending, { invert: true }) })}
+  const [extra, place] = await Promise.all([
+    env.DB.prepare(`SELECT COALESCE(SUM(CASE WHEN status='refunded' THEN gross_cents END),0) refv, SUM(status='refunded') refn, SUM(status='chargeback') cbn,
+        SUM(status IN ('approved','refunded','chargeback') AND kind='main') base
+      FROM orders WHERE is_test=0 AND ${f.orders} AND date(created_at,'-3 hours') BETWEEN ? AND ?`).bind(period.from, period.to).first(),
+    env.DB.prepare(`SELECT k1 plat, k2 pos, SUM(purchases) pur, SUM(spend_cents) spend FROM meta_breakdowns WHERE kind='placement' AND ${f.spend} AND date BETWEEN ? AND ? GROUP BY k1, k2 HAVING pur > 0 ORDER BY pur DESC LIMIT 6`).bind(period.from, period.to).all(),
+  ]);
+  const liquid = cur.gross - cur.fee;
+  const kpis = `<div class="grid g4">
+    ${kpi("ROAS", mult(cur.roas), { d: delta(cur.roas, old.roas), hint: "Faturamento ÷ gasto com anúncios" })}
+    ${kpi("Faturamento bruto", brl(cur.gross), { d: delta(cur.gross, old.gross), sp: sp("gross") })}
+    ${kpi("Faturamento líquido", brl(liquid), { d: delta(liquid, old.gross - old.fee), hint: "Bruto menos a taxa do gateway" })}
+    ${kpi("Vendas pendentes", `${brl(cur.pendingValue)} <small class="mut" style="font-size:13px">${num(cur.pending)}</small>`, { d: delta(cur.pending, old.pending, { invert: true }) })}
+    ${kpi("Lucro", `<span class="${cur.profit < 0 ? "negv" : "pos"}">${brl(cur.profit)}</span>`, { d: delta(cur.profit, old.profit), sp: spark(days.map((d) => d.profit), cur.profit < 0 ? "var(--bad)" : "var(--acc)"), hint: "Faturamento − taxas − custo dos produtos − impostos − anúncios" })}
+    ${kpi("ROI", mult(cur.roi), { d: delta(cur.roi, old.roi), hint: "Lucro ÷ gasto com anúncios" })}
+    ${kpi("Gastos com anúncios", brl(cur.spend), { d: delta(cur.spend, old.spend, { invert: true }), sp: spark(days.map((d) => d.spend), "#f59e0b") })}
+    ${kpi("CPA", brl(cur.cpa), { d: delta(cur.cpa, old.cpa, { invert: true }), hint: "Gasto ÷ vendas principais (bump e upsell não contam como venda nova)" })}
+    ${kpi("Vendas aprovadas", num(cur.mainSales), { d: delta(cur.mainSales, old.mainSales), sp: sp("sales") })}
     ${kpi("Ticket médio", brl(cur.ticket), { d: delta(cur.ticket, old.ticket), hint: "Faturamento ÷ vendas principais (inclui bump e upsell)" })}
+    ${kpi("Margem", cur.gross ? pct(cur.profit / cur.gross) : "—", { hint: "Lucro ÷ faturamento" })}
     ${kpi("Checkout → venda", pct(cur.checkoutRate), { d: delta(cur.checkoutRate, old.checkoutRate), hint: "Vendas principais ÷ checkouts iniciados (Meta)" })}
   </div>`;
 
-  const steps = [["Cliques", cur.clicks], ["Visitas", cur.lpv], ["Checkouts", cur.ic], ["Pedidos gerados", cur.created], ["Vendas", cur.mainSales]];
-  const fmax = Math.max(...steps.map((s) => s[1]), 1);
-  const funnel = `<div class="card funnel"><h3>Funil</h3>${steps.map(([l, v], i) => `<div class="st"><span class="lab">${l}</span><div class="bar" style="width:${Math.max(2, (v / fmax) * 100)}%"></div><span class="val">${num(v)}</span>
-    ${i ? `<span class="cv">${steps[i - 1][1] ? pct(v / steps[i - 1][1]) : "—"} da etapa anterior</span>` : ""}</div>`).join("")}</div>`;
+  const funnel = `<div class="card sec"><h3>Funil de conversão (Meta Ads)</h3>${funnelChart([["Cliques", cur.clicks], ["Visitas na página", cur.lpv], ["Checkouts iniciados", cur.ic], ["Vendas iniciadas", cur.created], ["Vendas aprovadas", cur.mainSales]])}</div>`;
 
-  const wfRows = [["Faturamento", cur.gross, "tot"], ["Taxas", -cur.fee, "neg"], ["Imposto", -cur.tax, "neg"], ["Custo produto", -cur.product, "neg"], ["Anúncios", -cur.spend, "neg"], ["Lucro", cur.profit, cur.profit >= 0 ? "pos" : "neg"]];
-  const wmax = Math.max(...wfRows.map((r) => Math.abs(r[1])), 1);
-  const wf = `<div class="card wf"><h3>De onde vem o lucro</h3>${wfRows.map(([l, v, c]) => `<div class="r"><span class="mut">${l}</span><div class="b ${c}" style="width:${Math.max(1, (Math.abs(v) / wmax) * 100)}%"></div><span class="n">${brl(v)}</span></div>`).join("")}</div>`;
+  const mcolor = { pix: "#22c55e", card: "#1f6bff", boleto: "#f59e0b" };
+  const paid = br.methods.filter((m) => m.ok);
+  const payDonut = `<div class="card"><h3>Vendas por pagamento</h3>${donut(["pix", "card", "boleto", "other"].map((k) => {
+    const rows = k === "other" ? paid.filter((m) => !mcolor[m.method]) : paid.filter((m) => m.method === k);
+    return { l: k === "other" ? "Outros" : METHOD[k] || k, v: rows.reduce((a, m) => a + (m.ok || 0), 0), c: mcolor[k] || "#8b5cf6" };
+  }), num(paid.reduce((a, m) => a + (m.ok || 0), 0)))}</div>`;
+  const appr = `<div class="card"><h3>Taxa de aprovação</h3><div class="appr">${[["card", "Cartão"], ["pix", "Pix"], ["boleto", "Boleto"]].map(([k, l]) => {
+    const g = conv.gateway.find((x) => x.method === k); return `<div class="it"><span>${l}</span><span class="rv">${g ? `${pct(g.rate, 0)} <small class="mut">${num(g.ok)}/${num(g.n)}</small>` : "N/A"}${ring(g?.rate ?? null, mcolor[k])}</span></div>`; }).join("")}</div></div>`;
+  const prods = `<div class="card"><h3>Vendas por produto</h3><div class="list">${br.products.slice(0, 6).map((p) => `<div class="it"><span>${esc(p.name)} ${roleTag(p.role)} <span class="mut">· ${num(p.n)}</span></span><b>${brl(p.v)}</b></div>`).join("") || `<div class="empty">Nenhuma venda por aqui.</div>`}</div></div>`;
+
+  const PLC = { "instagram:instagram_reels": "Instagram Reels", "instagram:feed": "Instagram Feed", "instagram:instagram_stories": "Instagram Stories", "facebook:feed": "Facebook Feed", "facebook:facebook_reels": "Facebook Reels", "facebook:facebook_stories": "Facebook Stories", "facebook:marketplace": "Marketplace", "facebook:video_feeds": "Facebook Vídeos", "instagram:instagram_explore": "Instagram Explorar" };
+  const pmax = Math.max(1, ...place.results.map((r) => r.pur));
+  const placeCard = `<div class="card"><h3>Vendas por posicionamento <a data-nav data-keep href="/publico" class="mut" style="font-size:12.5px">ver público →</a></h3>${place.results.length ? place.results.map((r) => `<div class="hbar"><span>${esc(PLC[`${r.plat}:${r.pos}`] || `${r.plat} · ${String(r.pos).replace(/_/g, " ")}`)}</span><b>${num(r.pur)} <small class="mut">· CPA ${brl(r.spend / r.pur)}</small></b><div class="t"><i style="width:${(r.pur / pmax) * 100}%"></i></div></div>`).join("")
+    : `<div class="empty">Nenhuma venda por aqui. Vem das compras que o Meta registrou.</div>`}</div>`;
+  const base0 = extra?.base || 0;
+  const minis = `<div class="mini">
+    ${kpi("Imposto total", brl(cur.tax))}${kpi("Taxas", brl(cur.fee))}
+    ${kpi("Custo dos produtos", brl(cur.product))}${kpi("Reembolsos", base0 ? pct((extra.refn || 0) / base0) : "0,0%")}
+    ${kpi("Vendas reembolsadas", brl(extra?.refv || 0))}${kpi("Chargeback", base0 ? pct((extra.cbn || 0) / base0) : "0,0%")}</div>`;
 
   const mixTot = Object.values(conv.mix).reduce((a, b) => a + b, 0) || 1;
   const mix = `<div class="card"><h3>Faturamento por tipo de produto</h3><div class="stack">${["main", "bump", "upsell"].map((r) => `<i class="r-${r}" style="width:${((conv.mix[r] || 0) / mixTot) * 100}%"></i>`).join("")}</div>
-    <div class="legend" style="margin-top:10px">${["main", "bump", "upsell"].map((r) => `<span><i class="r-${r}"></i>${ROLE[r][0]} ${brl(conv.mix[r] || 0)}</span>`).join("")}</div>
-    <div class="list" style="margin-top:8px">${br.products.slice(0, 6).map((p) => `<div class="it"><span>${esc(p.name)} ${roleTag(p.role)} <span class="mut">· ${num(p.n)}</span></span><b>${brl(p.v)}</b></div>`).join("") || `<div class="empty">Nenhuma venda.</div>`}</div></div>`;
+    <div class="legend" style="margin-top:10px">${["main", "bump", "upsell"].map((r) => `<span><i class="r-${r}"></i>${ROLE[r][0]} ${brl(conv.mix[r] || 0)}</span>`).join("")}</div></div>`;
 
   const itemsChips = (s) => String(s || "").split("§").filter(Boolean).map((x) => { const [r, n] = x.split("|"); return `<span class="pchip r-${r}">${esc(n)}</span>`; }).join("");
-  const last = `<div class="card"><h3>Últimas vendas <a data-nav data-keep href="/vendas" class="mut" style="font-size:13px">ver todas →</a></h3><div class="list">${recent.results.length ? recent.results.map((o) => `<div class="it"><div style="min-width:0"><div class="pchips">${itemsChips(o.items) || "<b>Pedido</b>"}</div><small class="mut">${fmtDT(o.created_at)} · ${METHOD[o.method] || ""} · ${esc(o.utm_campaign ? String(o.utm_campaign).split("|")[0] : ATTR[o.attribution] || "—")}</small></div><div style="text-align:right;flex:none"><b>${brl(o.gross_cents)}</b><br>${badge(...(STATUS[o.status] || [o.status]))}</div></div>`).join("") : `<div class="empty">Nenhuma venda ainda.</div>`}</div></div>`;
+  const last = `<div class="card"><h3>Últimas vendas <a data-nav data-keep href="/vendas" class="mut" style="font-size:12.5px">ver todas →</a></h3><div class="list">${recent.results.length ? recent.results.map((o) => `<div class="it"><div style="min-width:0"><div class="pchips">${itemsChips(o.items) || "<b>Pedido</b>"}</div><small class="mut">${fmtDT(o.created_at)} · ${METHOD[o.method] || ""} · ${esc(o.utm_campaign ? String(o.utm_campaign).split("|")[0] : ATTR[o.attribution] || "—")}</small></div><div style="text-align:right;flex:none"><b>${brl(o.gross_cents)}</b><br>${badge(...(STATUS[o.status] || [o.status]))}</div></div>`).join("") : `<div class="empty">Nenhuma venda ainda.</div>`}</div></div>`;
 
   const wa = (p, n, v) => `https://wa.me/55${String(p).replace(/^55/, "")}?text=${encodeURIComponent(`Oi ${String(n || "").split(" ")[0]}! Vi que você gerou um Pix de ${brl(v)} e ainda não finalizou. Posso te ajudar?`)}`;
   const recover = `<div class="card"><h3>Recuperar Pix (7 dias) ${badge(`${pix.results.length}`, "warn")}</h3><div class="list">${pix.results.length ? pix.results.slice(0, 8).map((o) => `<div class="it"><div><b>${esc(o.name || "Cliente")}</b><br><small class="mut">${fmtDT(o.created_at)} · ${brl(o.gross_cents)}</small></div><a class="btn sm" target="_blank" rel="noopener" href="${wa(o.phone, o.name, o.gross_cents)}">WhatsApp</a></div>`).join("") : `<div class="empty">Nenhum Pix pendente para recuperar.</div>`}${pix.results.length > 8 ? `<p class="mut" style="font-size:13px;margin:8px 0 0">+ ${pix.results.length - 8} mais antigos</p>` : ""}</div></div>`;
 
   const body = `${topbar(url, "Geral", period, offers)}
-  ${head}${hero}${sugs}${kpis}
+  ${head}${kpis}${sugs}
+  ${funnel}
+  <div class="card sec"><h3>Faturamento × investimento × lucro por dia</h3>${dailyChart(days)}</div>
+  <div class="card sec"><h3>Vendas por horário</h3>${hoursChart(br.hours)}</div>
+  <div class="grid g3 sec">${payDonut}${prods}${appr}</div>
+  <div class="grid g2 sec">${placeCard}${minis}</div>
   <div class="grid g2 sec">${convCard(conv)}${mix}</div>
-  <div class="grid g2 sec"><div class="card"><h3>Resultado por dia</h3>${dailyChart(days)}</div>${funnel}</div>
-  <div class="grid g2 sec">${wf}<div class="card"><h3>Vendas por horário</h3>${hoursChart(br.hours)}</div></div>
   <div class="grid g2 sec">${last}${recover}</div>`;
   return page(req, { title: "Geral", active: "geral", body, url });
 }
@@ -249,41 +273,65 @@ export async function trafego(req, env, url) {
 }
 
 // ---------------- Criativos (mesmo criativo em vários conjuntos vira uma linha) ----------------
+const SUMK = ["spend", "imp", "clicks", "ic", "sales", "pend", "gross", "net", "v3s", "vthru", "vp25", "vp50", "vp75", "vp100"];
+const hookRate = (g) => g.v3s && g.imp ? g.v3s / g.imp : null;
+const bodyRate = (g) => g.v3s ? g.vp75 / g.v3s : null;
+
+/** Tabela por peça (hook, body, ângulo): soma todos os anúncios que usam a mesma peça. */
+function pieceTable(title, map, T, hint, mode = "hook") {
+  const rows = [...map.entries()].sort((x, y) => y[1].spend - x[1].spend);
+  if (!rows.length) return "";
+  const ok = rows.filter(([, r]) => r.sales >= 2);
+  const best = ok.length > 1 ? ok.reduce((m, r) => (r[1].spend / r[1].sales < m[1].spend / m[1].sales ? r : m)) : null;
+  const rate = mode === "body" ? bodyRate : hookRate;
+  const hrs = rows.map(([, r]) => rate(r)).filter((x) => x != null);
+  const bestHook = mode !== "none" && hrs.length > 1 ? Math.max(...hrs) : null;
+  return `<div class="card"><h3>${title}<span class="mut" style="font-size:12px;font-weight:600">${hint}</span></h3><div class="scroll" style="border:0"><table class="tbl"><thead><tr><th class="nm">${title.replace("Por ", "")}</th><th>Anúncios</th><th>Gasto</th><th>Assistem 3 s</th><th>Chegam a 75%</th><th>CTR</th><th>Vendas</th><th>CPA</th><th>ROAS</th><th>Lucro</th></tr></thead><tbody>
+    ${rows.map(([k, r]) => { const hr = hookRate(r), br2 = bodyRate(r), pr = T.profit(r);
+      return `<tr><td class="nm"><b>${esc(k)}</b> ${best && best[0] === k ? badge("vende mais barato", "good") : ""}${bestHook != null && rate(r) === bestHook ? badge(mode === "body" ? "segura mais" : "melhor gancho", "ok") : ""}</td><td>${r.n}</td><td>${brl(r.spend)}</td>
+      <td class="${hr == null ? "" : hr >= 0.3 ? "pos" : hr < 0.2 ? "negv" : ""}">${hr == null ? "—" : pct(hr)}</td><td>${br2 == null ? "—" : pct(br2)}</td><td>${r.imp ? pct(r.clicks / r.imp, 2) : "—"}</td>
+      <td>${num(r.sales)}</td><td>${r.sales ? brl(r.spend / r.sales) : "—"}</td><td>${mult(r.spend ? r.gross / r.spend : null)}</td><td class="${pr >= 0 ? "pos" : "negv"}">${brl(pr)}</td></tr>`; }).join("")}</tbody></table></div></div>`;
+}
+
 export async function criativos(req, env, url) {
   const { period, offers, f, campMap } = await base(env, url);
   const T = offerTools(offers, campMap);
   const [ads, ents, bes, tired] = await Promise.all([adRows(env, period, f), entities(env), breakevens(env, offers), fatigue(env, period.today)]);
   const groups = new Map();
+  const blank = () => ({ n: 0, ...Object.fromEntries(SUMK.map((k) => [k, 0])) });
+  const hooks = new Map(), bodies = new Map(), angles = new Map(), combos = new Map();
+  const add = (map, key, a) => { if (!key) return; if (!map.has(key)) map.set(key, blank()); const m = map.get(key); m.n++; for (const k of SUMK) m[k] += a[k] || 0; };
   for (const a of ads) {
-    const name = ents.get(a.ad_id)?.name || a.name || a.ad_id;
+    const name = ents.get(a.ad_id)?.name || a.name || (a.u_a ? String(a.u_a).split("|")[0] : a.ad_id);
     const key = a.creative_id || name;
-    if (!groups.has(key)) groups.set(key, { name, o: T.of(a.campaign_id), thumb: a.thumb, n: 0, on: 0, tired: false, spend: 0, imp: 0, clicks: 0, ic: 0, sales: 0, pend: 0, gross: 0, net: 0 });
+    if (!groups.has(key)) groups.set(key, { name, o: T.of(a.campaign_id), thumb: a.thumb, on: 0, tired: false, ...blank() });
     const g = groups.get(key);
     g.n++; g.on += ents.get(a.ad_id)?.status === "ACTIVE" ? 1 : 0; g.tired ||= tired.has(a.ad_id); g.thumb ||= a.thumb;
-    for (const k of ["spend", "imp", "clicks", "ic", "sales", "pend", "gross", "net"]) g[k] += a[k] || 0;
-  }
-  // Ângulos pelo padrão de nome: angulo_gancho_formato_versao
-  const angles = new Map();
-  for (const g of groups.values()) {
-    const parts = String(g.name).toLowerCase().split(/[_\s-]+/);
-    const ang = parts.length >= 3 ? parts[0] : null;
-    if (!ang) continue;
-    if (!angles.has(ang)) angles.set(ang, { n: 0, spend: 0, sales: 0, gross: 0, net: 0, profit: 0 });
-    const a = angles.get(ang); a.n++; a.profit += T.profit(g, g.o); for (const k of ["spend", "sales", "gross", "net"]) a[k] += g[k];
+    for (const k of SUMK) g[k] += a[k] || 0;
+    const pc = creativeParts(name);
+    add(hooks, pc.hook, a); add(bodies, pc.body, a); add(angles, pc.angle, a);
+    if (pc.hook && pc.body) add(combos, `${pc.hook} + ${pc.body}`, a);
   }
   const list = [...groups.values()].sort((a, b) => b.spend - a.spend);
   const cards = list.map((g) => {
-    const [vt, vc] = verdict({ ...g, profit: T.profit(g, g.o) }, g.o ? bes.get(g.o.id) : null);
+    const [vt, vc] = verdict({ ...g, profit: T.profit(g) }, g.o ? bes.get(g.o.id) : null);
+    const hr = hookRate(g), b75 = bodyRate(g);
     return `<div class="card"><div class="name" style="margin-bottom:10px">${g.thumb ? `<img src="${esc(g.thumb)}" alt="" loading="lazy" style="width:52px;height:52px">` : ""}<div><b>${esc(g.name)}</b><small>${g.n} anúncio(s) · ${g.on} ligado(s)</small></div></div>
       <div class="grid g3" style="gap:8px;font-size:13.5px"><div><span class="mut">Gasto</span><br><b>${brl(g.spend)}</b></div><div><span class="mut">Vendas</span><br><b>${num(g.sales)}</b></div><div><span class="mut">CPA</span><br><b>${g.sales ? brl(g.spend / g.sales) : "—"}</b></div>
-      <div><span class="mut">ROAS</span><br><b>${mult(g.spend ? g.gross / g.spend : null)}</b></div><div><span class="mut">CTR</span><br><b>${g.imp ? pct(g.clicks / g.imp, 2) : "—"}</b></div><div><span class="mut">IC</span><br><b>${num(g.ic)}</b></div></div>
+      <div><span class="mut">ROAS</span><br><b>${mult(g.spend ? g.gross / g.spend : null)}</b></div><div><span class="mut">CTR</span><br><b>${g.imp ? pct(g.clicks / g.imp, 2) : "—"}</b></div><div><span class="mut">IC</span><br><b>${num(g.ic)}</b></div>
+      ${hr != null ? `<div><span class="mut">Hook (3 s)</span><br><b class="${hr >= 0.3 ? "pos" : hr < 0.2 ? "negv" : ""}">${pct(hr)}</b></div><div><span class="mut">Body (75%)</span><br><b>${pct(b75)}</b></div><div><span class="mut">ThruPlay</span><br><b>${pct(g.vthru / g.v3s)}</b></div>` : ""}</div>
       <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">${badge(vt, vc)}${g.tired ? badge("cansando", "warn") : ""}${g.pend ? badge(`${g.pend} Pix pendente(s)`) : ""}</div></div>`;
   }).join("");
-  const angRows = [...angles.entries()].sort((a, b) => b[1].spend - a[1].spend);
+  const named = hooks.size || bodies.size;
+  const how = `<div class="card"><h3>Como o painel separa hook e body</h3><p class="mut" style="margin:0">Pelo nome do anúncio: <b>H3 | B1 | CTA2</b> ou <b>hook-dor_body-prova</b>. Cada peça soma os números de todos os anúncios que a usam, então dá para ver qual hook vende mais em qualquer body.
+    Em vídeo, <b>Assistem 3 s</b> mede o hook (bom: acima de 30%) e <b>Chegam a 75%</b> mede o body.</p></div>`;
   const body = `${topbar(url, "Criativos", period, offers)}
-  <div class="card"><h3>Desempenho por ângulo</h3>${angRows.length ? `<div class="scroll" style="border:0"><table class="tbl"><thead><tr><th>Ângulo</th><th>Criativos</th><th>Gasto</th><th>Vendas</th><th>CPA</th><th>ROAS</th><th>Lucro</th></tr></thead><tbody>
-    ${angRows.map(([k, a]) => `<tr><td><b>${esc(k)}</b></td><td>${a.n}</td><td>${brl(a.spend)}</td><td>${num(a.sales)}</td><td>${a.sales ? brl(a.spend / a.sales) : "—"}</td><td>${mult(a.spend ? a.gross / a.spend : null)}</td><td class="${a.profit >= 0 ? "pos" : "negv"}">${brl(a.profit)}</td></tr>`).join("")}</tbody></table></div>`
-    : `<p class="mut">Nomeie os anúncios como <b>angulo_gancho_formato_versao</b> (ex.: <i>presente_pergunta_video_v1</i>) e o painel soma o desempenho de cada ângulo aqui.</p>`}</div>
+  ${named ? "" : how}
+  <div class="sec">${pieceTable("Por hook", hooks, T, "3 primeiros segundos")}</div>
+  <div class="sec">${pieceTable("Por body", bodies, T, "o resto do vídeo", "body")}</div>
+  ${combos.size ? `<div class="sec">${pieceTable("Por combinação", combos, T, "hook + body", "none")}</div>` : ""}
+  ${angles.size ? `<div class="sec">${pieceTable("Por ângulo", angles, T, "", "none")}</div>` : ""}
+  ${named ? `<div class="sec">${how}</div>` : ""}
   <div class="grid g3 sec">${cards || `<div class="card empty">Nenhum criativo com gasto neste período.</div>`}</div>`;
   return page(req, { title: "Criativos", active: "criativos", body, url });
 }

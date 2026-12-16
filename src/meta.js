@@ -11,6 +11,8 @@ function act(actions, types) {
   return Math.round(best);
 }
 
+const vsum = (a) => Array.isArray(a) ? Math.round(a.reduce((t, x) => t + (Number(x.value) || 0), 0)) : 0;
+
 async function gget(env, path, params = {}, token = env.META_TOKEN) {
   if (env.META_MOCK === "1") return mockGraph(path, params);
   const u = new URL(path.startsWith("http") ? path : G + path);
@@ -70,17 +72,20 @@ export async function syncMeta(env, { days = 3 } = {}) {
       const toBrl = (v) => acc.currency === "BRL" ? v : acc.currency === "USD" && usd ? v * usd : v;
       const ins = await gall(env, `/${id}/insights`, {
         level: "ad", time_increment: "1", time_range: { since, until }, limit: "500",
-        fields: "ad_id,adset_id,campaign_id,spend,impressions,inline_link_clicks,actions",
+        fields: "ad_id,adset_id,campaign_id,spend,impressions,inline_link_clicks,actions,video_thruplay_watched_actions,video_p25_watched_actions,video_p50_watched_actions,video_p75_watched_actions,video_p100_watched_actions",
       }, acc.token);
       const stmts = ins.map((r) => env.DB.prepare(
-        `INSERT INTO meta_insights (date, ad_id, account_id, campaign_id, adset_id, spend_cents, spend_raw, currency, impressions, link_clicks, lpv, ic, purchases, updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-         ON CONFLICT(date, ad_id) DO UPDATE SET spend_cents=?6, spend_raw=?7, currency=?8, impressions=?9, link_clicks=?10, lpv=?11, ic=?12, purchases=?13, updated_at=?14`,
+        `INSERT INTO meta_insights (date, ad_id, account_id, campaign_id, adset_id, spend_cents, spend_raw, currency, impressions, link_clicks, lpv, ic, purchases, updated_at, v3s, vthru, vp25, vp50, vp75, vp100)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+         ON CONFLICT(date, ad_id) DO UPDATE SET spend_cents=?6, spend_raw=?7, currency=?8, impressions=?9, link_clicks=?10, lpv=?11, ic=?12, purchases=?13, updated_at=?14,
+           v3s=?15, vthru=?16, vp25=?17, vp50=?18, vp75=?19, vp100=?20`,
       ).bind(
         r.date_start, r.ad_id, acc.account_id, r.campaign_id, r.adset_id,
         Math.round(toBrl(Number(r.spend) || 0) * 100), Number(r.spend) || 0, acc.currency,
         Number(r.impressions) || 0, Number(r.inline_link_clicks) || 0,
         act(r.actions, ["landing_page_view"]), act(r.actions, IC), act(r.actions, PUR), nowIso(),
+        act(r.actions, ["video_view"]), vsum(r.video_thruplay_watched_actions), vsum(r.video_p25_watched_actions),
+        vsum(r.video_p50_watched_actions), vsum(r.video_p75_watched_actions), vsum(r.video_p100_watched_actions),
       ));
       for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
       rows += ins.length;
@@ -126,6 +131,65 @@ export async function syncMeta(env, { days = 3 } = {}) {
     return { accounts: accounts.length, rows };
   } catch (e) {
     await setHealth(env, "meta_sync", false, String(e.message || e));
+    return { error: String(e.message || e) };
+  }
+}
+
+/**
+ * Público: o mesmo resultado aberto por idade/sexo, estado e posicionamento.
+ * Roda de hora em hora (é mais pesado). Conta nova ganha 30 dias de histórico.
+ */
+const BREAKS = [["age_gender", "age,gender"], ["region", "region"], ["placement", "publisher_platform,platform_position"]];
+export async function syncBreakdowns(env, { days = 3 } = {}) {
+  if (!env.META_TOKEN && env.META_MOCK !== "1") return { skipped: true };
+  try {
+    const seen = JSON.parse((await env.DB.prepare("SELECT value FROM settings WHERE key='meta_seen'").first())?.value || "[]");
+    const wanted = (await env.DB.prepare("SELECT value FROM settings WHERE key='meta_accounts'").first())?.value;
+    let ids = seen.map((a) => String(a.id));
+    if (wanted) { const set = new Set(wanted.split(",").map((x) => x.trim().replace(/^act_/, ""))); ids = ids.filter((i) => set.has(i)); }
+    let done = [];
+    try { done = JSON.parse((await env.DB.prepare("SELECT value FROM settings WHERE key='breakdowns_backfilled'").first())?.value || "[]"); } catch {}
+    const tokens = String(env.META_TOKEN || "mock").split(",").map((t) => t.trim()).filter(Boolean);
+    const tz = Number(env.TZ_OFFSET_MIN || -180);
+    const until = localDate(new Date(), tz);
+    const usd = await usdRate(env);
+    let rows = 0, backfilled = null;
+    for (const accId of ids) {
+      let span = days;
+      if (!done.includes(accId) && !backfilled) { span = 30; backfilled = accId; }
+      const since = localDate(new Date(Date.now() - (span - 1) * 86400000), tz);
+      // Descobre qual token enxerga a conta e a moeda dela
+      let tk = null, currency = "BRL";
+      for (const t of tokens) { try { const a = await gget(env, `/act_${accId}`, { fields: "currency" }, t); tk = t; currency = a.currency || "BRL"; break; } catch {} }
+      if (!tk) continue;
+      const toBrl = (v) => currency === "BRL" ? v : currency === "USD" && usd ? v * usd : v;
+      for (const [kind, br] of BREAKS) {
+        const ins = await gall(env, `/act_${accId}/insights`, {
+          level: "ad", time_increment: "1", time_range: { since, until }, limit: "500", breakdowns: br,
+          fields: "ad_id,campaign_id,spend,impressions,inline_link_clicks,actions",
+        }, tk);
+        const stmts = ins.map((r) => {
+          const [k1, k2] = kind === "age_gender" ? [r.age, r.gender] : kind === "region" ? [r.region, ""] : [r.publisher_platform, r.platform_position];
+          return env.DB.prepare(
+            `INSERT INTO meta_breakdowns (date, ad_id, kind, k1, k2, account_id, campaign_id, spend_cents, impressions, link_clicks, ic, purchases, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(date, ad_id, kind, k1, k2) DO UPDATE SET spend_cents=?8, impressions=?9, link_clicks=?10, ic=?11, purchases=?12, updated_at=?13`,
+          ).bind(r.date_start, r.ad_id, kind, String(k1 || "?").slice(0, 80), String(k2 || "").slice(0, 80), accId, r.campaign_id,
+            Math.round(toBrl(Number(r.spend) || 0) * 100), Number(r.impressions) || 0, Number(r.inline_link_clicks) || 0,
+            act(r.actions, IC), act(r.actions, PUR), nowIso());
+        });
+        for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+        rows += ins.length;
+      }
+    }
+    if (backfilled) {
+      done.push(backfilled);
+      await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('breakdowns_backfilled', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(done)).run();
+    }
+    await setHealth(env, "meta_publico", true, `${ids.length} conta(s), ${rows} linhas até ${until}${backfilled ? ` (30 dias da conta ${backfilled})` : ""}`);
+    return { rows };
+  } catch (e) {
+    await setHealth(env, "meta_publico", false, String(e.message || e));
     return { error: String(e.message || e) };
   }
 }
@@ -182,10 +246,20 @@ export async function purge(env) {
 }
 
 // ---------- dados simulados para testar sem o Meta ----------
-function mockGraph(path) {
+function mockBreak(br, today) {
+  const base = { date_start: today, ad_id: "120200000002001", campaign_id: "120200000009001" };
+  const row = (o, spend, imp, clicks, ic, pur) => ({ ...base, ...o, spend: String(spend), impressions: String(imp), inline_link_clicks: String(clicks),
+    actions: [{ action_type: "initiate_checkout", value: String(ic) }, { action_type: "purchase", value: String(pur) }] });
+  if (br === "age,gender") return [row({ age: "35-44", gender: "female" }, 20, 1500, 60, 7, 2), row({ age: "45-54", gender: "female" }, 12, 900, 30, 4, 1), row({ age: "25-34", gender: "male" }, 8, 600, 10, 1, 0)];
+  if (br === "region") return [row({ region: "Sao Paulo (state)" }, 18, 1200, 50, 6, 2), row({ region: "Minas Gerais" }, 10, 800, 25, 3, 1), row({ region: "Bahia" }, 9, 700, 12, 1, 0)];
+  return [row({ publisher_platform: "instagram", platform_position: "instagram_reels" }, 22, 1800, 70, 8, 2), row({ publisher_platform: "facebook", platform_position: "feed" }, 15, 1000, 25, 3, 1), row({ publisher_platform: "audience_network", platform_position: "an_classic" }, 5, 700, 3, 0, 0)];
+}
+function mockGraph(path, params) {
   const today = localDate();
   const ystd = localDate(new Date(Date.now() - 86400000));
   if (path.startsWith("/me/adaccounts")) return { data: [{ account_id: "111", name: "Conta Teste", currency: "BRL" }] };
+  if (path.endsWith("/insights") && params?.breakdowns) return { data: mockBreak(params.breakdowns, today) };
+  if (/^\/act_\d+$/.test(path)) return { id: path.slice(1), currency: "BRL" };
   if (path.endsWith("/insights")) return { data: [
     { date_start: today, ad_id: "120200000002001", adset_id: "120200000001001", campaign_id: "120200000009001", spend: "42.50", impressions: "3100", inline_link_clicks: "120",
       actions: [{ action_type: "landing_page_view", value: "90" }, { action_type: "omni_initiated_checkout", value: "14" }, { action_type: "initiate_checkout", value: "14" }, { action_type: "purchase", value: "3" }] },
