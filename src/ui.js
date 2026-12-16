@@ -104,6 +104,24 @@ form.f input,form.f select{background:var(--panel2);border:1px solid var(--line)
 .loading main{opacity:.55;transition:opacity .15s}
 details>summary{list-style:none;cursor:pointer}details>summary::-webkit-details-marker{display:none}
 form.f h3{font-size:14px;color:var(--mut)}
+.tabs3{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px}
+.tabs3 a{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;text-align:center;font-weight:650;color:var(--mut);min-height:44px}
+.tabs3 a.on{color:var(--acc);border-color:var(--acc);box-shadow:inset 0 -2px 0 var(--acc)}
+.gridbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.filters label{display:grid;gap:4px;font-size:12.5px;color:var(--mut);font-weight:600}.filters .sel{width:100%;min-width:0}
+.lf-grid th{cursor:pointer;user-select:none}.lf-grid th.asc:after{content:" ▲"}.lf-grid th.desc:after{content:" ▼"}
+.lf-grid td.nm,.lf-grid th.nm{text-align:left;min-width:220px;max-width:320px;white-space:normal}
+.lf-grid td{font-variant-numeric:tabular-nums}.lf-grid tfoot td{font-weight:700;background:var(--panel2)}
+.lf-grid .name a{color:var(--txt)}.lf-grid .name a:hover{color:var(--acc);text-decoration:underline}
+.tog{flex:none;width:34px;height:20px;border-radius:999px;background:var(--line);position:relative}
+.tog:after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:left .15s}
+.tog.on{background:var(--blue)}.tog.on:after{left:17px}
+dialog#colsdlg{max-width:560px;width:calc(100% - 24px);color:var(--txt);padding:18px}
+dialog#colsdlg::backdrop{background:rgba(0,0,0,.55)}
+.colslist{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;max-height:60vh;overflow:auto}
+.colslist label{display:flex;gap:8px;align-items:center;font-size:14px;min-height:32px}
+@media (max-width:760px){.filters{grid-template-columns:1fr 1fr}.colslist{grid-template-columns:1fr}.tabs3 a{padding:10px 4px;font-size:13px}.lf-grid td.nm,.lf-grid th.nm{min-width:150px}}
 form.f select,form.f input{width:100%;min-width:0}.grid>*{min-width:0}.code{max-width:100%}
 @media (max-width:1100px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:1fr}}
 @media (max-width:760px){
@@ -123,12 +141,30 @@ const JS = `
 function go(url,push){if(busy)return;busy=true;document.body.classList.add('loading');
 fetch(url,{headers:{'x-partial':'1'},credentials:'same-origin'}).then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(h){
 var i=h.indexOf('\\n');document.title=h.slice(0,i);document.getElementById('page').innerHTML=h.slice(i+1);
-if(push)history.pushState(null,'',url);window.scrollTo(0,0);mark();}).catch(function(){location.href=url}).finally(function(){busy=false;document.body.classList.remove('loading')})}
+if(push)history.pushState(null,'',url);window.scrollTo(0,0);mark();grid();}).catch(function(){location.href=url}).finally(function(){busy=false;document.body.classList.remove('loading')})}
 function mark(){var p=location.pathname;document.querySelectorAll('.nav a').forEach(function(a){a.classList.toggle('on',a.getAttribute('href').split('?')[0]===p)})}
 document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[data-nav]');if(!a||e.metaKey||e.ctrlKey)return;e.preventDefault();
 var u=new URL(a.href,location.href);if(a.hasAttribute('data-keep')){var q=new URLSearchParams(location.search);['p','de','ate','o'].forEach(function(k){if(q.get(k)&&!u.searchParams.get(k))u.searchParams.set(k,q.get(k))})}go(u.pathname+u.search,true)});
 document.addEventListener('change',function(e){var f=e.target.closest&&e.target.closest('form[data-auto]');if(f){var u=new URL(f.action||location.href,location.href);new FormData(f).forEach(function(v,k){if(v)u.searchParams.set(k,v);else u.searchParams.delete(k)});go(u.pathname+u.search,true)}});
 window.addEventListener('popstate',function(){go(location.pathname+location.search,false)});
+function grid(){var t=document.querySelector('table.lf-grid');if(!t)return;
+var K='lf_cols',def=[].map.call(document.querySelectorAll('#colsdlg input'),function(i){return i.dataset.def==='1'?i.value:null}).filter(Boolean),cols;
+try{cols=JSON.parse(localStorage.getItem(K)||'null')}catch(e){}if(!cols)cols=def;
+function apply(){var st=document.getElementById('lfcolcss');if(!st){st=document.createElement('style');st.id='lfcolcss';document.head.appendChild(st)}
+var all=[].map.call(document.querySelectorAll('#colsdlg input'),function(i){return i.value});
+st.textContent=all.filter(function(k){return cols.indexOf(k)<0}).map(function(k){return '.lf-grid [data-c="'+k+'"]{display:none}'}).join('');
+document.querySelectorAll('#colsdlg input').forEach(function(i){i.checked=cols.indexOf(i.value)>=0})}
+apply();var dlg=document.getElementById('colsdlg');
+document.querySelector('[data-cols]').onclick=function(){dlg.showModal()};
+dlg.querySelectorAll('[data-close]').forEach(function(b){b.onclick=function(){cols=[].filter.call(dlg.querySelectorAll('input'),function(i){return i.checked}).map(function(i){return i.value});try{localStorage.setItem(K,JSON.stringify(cols))}catch(e){}apply();dlg.close()}});
+dlg.querySelector('[data-reset]').onclick=function(){cols=def.slice();apply()};
+t.querySelectorAll('th[data-sort]').forEach(function(th,ix){th.onclick=function(){var k=th.dataset.sort,dir=th.classList.contains('desc')?1:-1;
+t.querySelectorAll('th').forEach(function(x){x.classList.remove('asc','desc')});th.classList.add(dir<0?'desc':'asc');
+var tb=t.tBodies[0],rs=[].slice.call(tb.rows);rs.sort(function(a,b){var A=a.cells[ix],B=b.cells[ix];
+if(k==='name')return dir*A.textContent.localeCompare(B.textContent,'pt');var x=parseFloat(A.dataset.v),y=parseFloat(B.dataset.v);
+if(isNaN(x))x=parseFloat((A.textContent||'').replace(/[^0-9,-]/g,'').replace(',','.'))||0;if(isNaN(y))y=parseFloat((B.textContent||'').replace(/[^0-9,-]/g,'').replace(',','.'))||0;return dir*(x-y)});
+rs.forEach(function(r){tb.appendChild(r)})}})}
+grid();
 })();`;
 
 /** Página inteira (ou só o miolo, quando a troca de aba pede x-partial). */

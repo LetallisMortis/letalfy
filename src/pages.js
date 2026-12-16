@@ -1,5 +1,5 @@
-import { esc, brl, num, pct, mult, page, topbar, delta, spark, kpi, badge, dailyChart, hoursChart } from "./ui.js";
-import { parsePeriod, offerCampaigns, offerFilters, summary, daily, breakdowns, adRows, entities, fatigue, breakevens, verdict } from "./data.js";
+import { esc, brl, num, pct, mult, page, topbar, delta, spark, kpi, badge, dailyChart, hoursChart, icon } from "./ui.js";
+import { parsePeriod, offerCampaigns, offerFilters, summary, daily, breakdowns, adRows, entities, fatigue, breakevens, verdict, lastChanges } from "./data.js";
 
 async function base(env, url) {
   const period = parsePeriod(url);
@@ -92,52 +92,133 @@ export async function geral(req, env, url) {
   return page(req, { title: "Geral", active: "geral", body, url });
 }
 
-// ---------------- Tráfego ----------------
+// ---------------- Tráfego (igual à Utmify: Contas / Campanhas / Conjuntos / Anúncios) ----------------
+const LEVELS = [["contas", "Contas"], ["campanhas", "Campanhas"], ["conjuntos", "Conjuntos"], ["anuncios", "Anúncios"]];
+const utmName = (v) => (v ? String(v).split("|")[0].replace(/\+/g, " ").trim() : null);
+const div = (a, b) => (b ? a / b : null);
+
+// Colunas na ordem da Utmify. d = aparece por padrão
+const COLS = [
+  ["orc", "Orçamento", 1], ["upd", "Últ. atualização", 1], ["vendas", "Vendas", 1], ["pend", "Vendas pendentes", 1], ["cpa", "CPA", 1],
+  ["roi", "ROI", 1], ["lucro", "Lucro", 1], ["ic", "IC", 1], ["cpc", "CPC", 1], ["gasto", "Gastos", 1], ["fat", "Faturamento", 1],
+  ["cpp", "CPP (custo por venda pendente)", 1], ["cpi", "CPI (custo por IC)", 1], ["cpt", "CPT (custo por vendas totais)", 1], ["roas", "ROAS", 1],
+  ["margem", "Margem", 1], ["ctr", "CTR", 1], ["cpm", "CPM", 1], ["imp", "Impressões", 1], ["cliques", "Cliques", 1], ["vis", "Vis. de pág.", 1],
+  ["icr", "ICR (IC ÷ vis. de pág.)", 1], ["con", "CON (vis. de pág. ÷ cliques)", 0], ["conv", "Conversão (vendas ÷ vis. de pág.)", 0],
+  ["fatpend", "Faturamento pendente", 0], ["recus", "Vendas recusadas", 0], ["cpv", "CPV (custo por vis. de pág.)", 0], ["veredito", "Veredito", 0],
+  ["conta", "Conta de anúncio", 0], ["id", "ID", 0],
+];
+
 export async function trafego(req, env, url) {
   const { period, offers, f, oid, campMap } = await base(env, url);
-  const [ads, ents, bes, tired] = await Promise.all([adRows(env, period, f), entities(env), breakevens(env, offers), fatigue(env, period.today)]);
-  const onlyOn = url.searchParams.get("ativos") === "1";
+  const sp = url.searchParams;
+  const nivel = LEVELS.some(([k]) => k === sp.get("nivel")) ? sp.get("nivel") : "campanhas";
+  const qName = (sp.get("q") || "").trim().toLowerCase();
+  const st = sp.get("status") || "";
+  const conta = (sp.get("conta") || "").replace(/\D/g, "");
+  const produto = (sp.get("produto") || "").slice(0, 200);
+  const pai = (sp.get("pai") || "").replace(/\D/g, "");
+  const ff = { ...f };
+  if (conta) { ff.spend += ` AND account_id='${conta}'`; ff.orders += ` AND campaign_id IN (SELECT id FROM meta_entities WHERE account_id='${conta}')`; }
+  if (produto) ff.orders += ` AND id IN (SELECT order_id FROM order_items WHERE name='${produto.replace(/'/g, "''")}')`;
+
+  const [ads, ents, bes, tired, changes, accRows, prodRows, untracked, sync] = await Promise.all([
+    adRows(env, period, ff), entities(env), breakevens(env, offers), fatigue(env, period.today), lastChanges(env),
+    env.DB.prepare("SELECT value FROM settings WHERE key='meta_seen'").first(),
+    env.DB.prepare("SELECT DISTINCT i.name FROM order_items i JOIN orders o ON o.id=i.order_id WHERE i.price_cents>0 AND o.created_at >= datetime('now','-90 days') ORDER BY i.name LIMIT 200").all(),
+    env.DB.prepare(`SELECT COUNT(*) n FROM orders WHERE status='approved' AND is_test=0 AND ad_id IS NULL AND ${ff.orders} AND date(created_at,'-3 hours') BETWEEN ? AND ?`).bind(period.from, period.to).first(),
+    env.DB.prepare("SELECT at, ok FROM health WHERE key='meta_sync'").first(),
+  ]);
+  let accounts = []; try { accounts = JSON.parse(accRows?.value || "[]"); } catch {}
+  const accName = new Map(accounts.map((a) => [a.id, a.name]));
   const T = offerTools(offers, campMap);
-  const add = (a, b) => { for (const k of ["spend", "imp", "clicks", "lpv", "ic", "sales", "allsales", "pend", "gross", "net"]) a[k] = (a[k] || 0) + (b[k] || 0); return a; };
 
-  const camps = new Map();
+  // Agrupa os anúncios no nível escolhido
+  const keyOf = { contas: (a) => a.account_id || "sem", campanhas: (a) => a.campaign_id || "?", conjuntos: (a) => a.adset_id || "?", anuncios: (a) => a.ad_id };
+  const parentOf = { campanhas: (a) => a.account_id, conjuntos: (a) => a.campaign_id, anuncios: (a) => a.adset_id };
+  const groups = new Map();
   for (const a of ads) {
-    const cid = a.campaign_id || "?", sid = a.adset_id || "?";
-    if (!camps.has(cid)) camps.set(cid, { id: cid, sets: new Map(), t: {} });
-    const c = camps.get(cid); add(c.t, a);
-    if (!c.sets.has(sid)) c.sets.set(sid, { id: sid, ads: [], t: {} });
-    const s = c.sets.get(sid); add(s.t, a); s.ads.push(a);
+    if (pai && parentOf[nivel] && String(parentOf[nivel](a) || "") !== pai) continue;
+    const k = keyOf[nivel](a);
+    if (!groups.has(k)) groups.set(k, { id: k, n: 0, campaign_id: a.campaign_id, account_id: a.account_id, thumb: a.thumb, profit: 0,
+      utm: nivel === "campanhas" ? a.u_c : nivel === "conjuntos" ? a.u_s : nivel === "anuncios" ? a.u_a : null });
+    const g = groups.get(k); g.n++; g.thumb ||= a.thumb;
+    g.utm ||= nivel === "campanhas" ? a.u_c : nivel === "conjuntos" ? a.u_s : nivel === "anuncios" ? a.u_a : null;
+    for (const x of ["spend", "imp", "clicks", "lpv", "ic", "sales", "allsales", "pend", "refused", "gross", "net", "pendv"]) g[x] = (g[x] || 0) + (a[x] || 0);
+    g.profit += T.profit(a, T.of(a.campaign_id));
+    g.tired ||= tired.has(a.ad_id);
   }
-  const isOn = (id) => (ents.get(id)?.status || "") === "ACTIVE";
-  const total = {}; let totalProfit = 0;
-  for (const c of camps.values()) { add(total, c.t); totalProfit += T.profit(c.t, T.of(c.id)); }
+  const nameOf = (g) => nivel === "contas" ? (g.id === "sem" ? "Sem conta (só pelas UTMs)" : accName.get(g.id) || `Conta ${g.id}`)
+    : ents.get(g.id)?.name || utmName(g.utm) || (g.id === "?" ? "Sem identificação" : g.id);
+  const statusOf = (g) => nivel === "contas" ? null : ents.get(g.id)?.status || null;
+  let rows = [...groups.values()].map((g) => ({ ...g, name: nameOf(g), status: statusOf(g), budget: ents.get(g.id)?.budget ?? null }));
+  if (qName) rows = rows.filter((r) => r.name.toLowerCase().includes(qName));
+  if (st === "ativos") rows = rows.filter((r) => r.status === "ACTIVE");
+  if (st === "pausados") rows = rows.filter((r) => r.status && r.status !== "ACTIVE");
+  rows.sort((a, b) => b.spend - a.spend || b.gross - a.gross);
 
-  const cells = (t, o, ent, noVerdict = false, fixedProfit = null) => {
-    const profit = fixedProfit ?? T.profit(t, o);
-    const [vt, vc] = noVerdict ? ["—", ""] : verdict({ ...t, profit }, o ? bes.get(o.id) : null);
-    return `<td>${brl(t.spend)}</td><td><b>${num(t.sales)}</b></td><td>${t.sales ? brl(t.spend / t.sales) : "—"}</td><td class="${profit >= 0 ? "pos" : "negv"}"><b>${brl(profit)}</b></td><td>${noVerdict ? "—" : badge(vt, vc)}</td><td>${num(t.ic)}</td><td>${num(t.pend)}</td><td>${mult(t.spend ? t.gross / t.spend : null)}</td>
-      <td>${ent?.budget != null ? brl(ent.budget, false) + "/dia" : "—"}</td><td>${t.imp ? pct(t.clicks / t.imp, 2) : "—"}</td><td>${t.clicks ? brl(t.spend / t.clicks) : "—"}</td>`;
+  const pct1 = (x) => (x == null ? "—" : pct(x, 2));
+  const upd = (id) => {
+    const c = changes.get(id); if (!c) return "—";
+    const when = new Date(c.at).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    if (c.pb != null && c.b != null && c.pb !== c.b) { const d = (c.b - c.pb) / c.pb; return `<span class="${d > 0 ? "pos" : "negv"}">Orçamento ${d > 0 ? "+" : ""}${(d * 100).toFixed(0)}%</span><br><small class="mut">${brl(c.pb, false)}→${brl(c.b, false)} · ${when}</small>`; }
+    if (c.ps && c.ps !== c.status) return `${c.status === "ACTIVE" ? "Ativado" : "Pausado"}<br><small class="mut">${when}</small>`;
+    return "—";
   };
-  const head = `<tr><th>Campanha › conjunto › anúncio</th><th>Gasto</th><th>Vendas</th><th>CPA</th><th>Lucro</th><th>Veredito</th><th>IC</th><th>Pendentes</th><th>ROAS</th><th>Orçamento</th><th>CTR</th><th>CPC</th></tr>`;
-  const rows = [...camps.values()].sort((a, b) => b.t.spend - a.t.spend).filter((c) => !onlyOn || isOn(c.id)).map((c) => {
-    const ce = ents.get(c.id), be = T.of(c.id);
-    const sets = [...c.sets.values()].sort((a, b) => b.t.spend - a.t.spend).filter((s) => !onlyOn || isOn(s.id)).map((s) => {
-      const se = ents.get(s.id);
-      const adsH = s.ads.sort((a, b) => b.spend - a.spend).filter((a) => !onlyOn || isOn(a.ad_id)).map((a) => {
-        const ae = ents.get(a.ad_id);
-        return `<tr class="lv2"><td><div class="name">${a.thumb ? `<img src="${esc(a.thumb)}" alt="" loading="lazy">` : ""}<div><span class="dotst ${isOn(a.ad_id) ? "on" : ""}"></span>${esc(ae?.name || a.name || a.ad_id)}${tired.has(a.ad_id) ? " " + badge("cansando", "warn") : ""}</div></div></td>${cells(a, be, null)}</tr>`;
-      }).join("");
-      return `<tr class="lv1"><td><span class="dotst ${isOn(s.id) ? "on" : ""}"></span>${esc(se?.name || s.id)}</td>${cells(s.t, be, se)}</tr>${adsH}`;
-    }).join("");
-    return `<tr><td><b><span class="dotst ${isOn(c.id) ? "on" : ""}"></span>${esc(ce?.name || c.id)}</b></td>${cells(c.t, be, ce)}</tr>${sets}`;
-  }).join("");
+  const cell = (r, isTotal = false) => {
+    const o = T.of(r.campaign_id);
+    const [vt, vc] = verdict({ ...r, profit: r.profit }, o ? bes.get(o.id) : null);
+    const v = {
+      orc: r.budget != null ? `${brl(r.budget)}<br><small class="mut">Diário</small>` : "—", upd: isTotal ? "—" : upd(r.id),
+      vendas: `<b>${num(r.allsales)}</b>`, pend: num(r.pend), cpa: r.allsales ? brl(r.spend / r.allsales) : "—",
+      roi: mult(div(r.profit, r.spend)), lucro: `<b class="${r.profit >= 0 ? "pos" : "negv"}">${brl(r.profit)}</b>`, ic: num(r.ic),
+      cpc: r.clicks ? brl(r.spend / r.clicks) : "—", gasto: brl(r.spend), fat: brl(r.gross), cpp: r.pend ? brl(r.spend / r.pend) : "—",
+      cpi: r.ic ? brl(r.spend / r.ic) : "—", cpt: r.allsales + r.pend ? brl(r.spend / (r.allsales + r.pend)) : "—", roas: mult(div(r.gross, r.spend)),
+      margem: pct1(div(r.profit, r.gross)), ctr: pct1(div(r.clicks, r.imp)), cpm: r.imp ? brl((r.spend / r.imp) * 1000) : "—",
+      imp: num(r.imp), cliques: num(r.clicks), vis: num(r.lpv), icr: pct1(div(r.ic, r.lpv)), con: pct1(div(r.lpv, r.clicks)),
+      conv: pct1(div(r.allsales, r.lpv)), fatpend: brl(r.pendv), recus: num(r.refused), cpv: r.lpv ? brl(r.spend / r.lpv) : "—",
+      veredito: isTotal ? "—" : badge(vt, vc), conta: isTotal ? "—" : esc(accName.get(r.account_id) || r.account_id || "—"), id: isTotal ? "—" : `<small>${esc(r.id)}</small>`,
+    };
+    const raw = { vendas: r.allsales, pend: r.pend, cpa: r.allsales ? r.spend / r.allsales : 1e15, roi: div(r.profit, r.spend) ?? -1e9, lucro: r.profit, ic: r.ic,
+      gasto: r.spend, fat: r.gross, roas: div(r.gross, r.spend) ?? -1, imp: r.imp, cliques: r.clicks, vis: r.lpv, orc: r.budget ?? -1, ctr: div(r.clicks, r.imp) ?? -1 };
+    return COLS.map(([k]) => `<td data-c="${k}"${raw[k] != null ? ` data-v="${raw[k]}"` : ""}>${v[k]}</td>`).join("");
+  };
+  const next = { contas: "campanhas", campanhas: "conjuntos", conjuntos: "anuncios" }[nivel];
+  const keep = (extra) => { const u = new URLSearchParams(sp); for (const [k, v] of Object.entries(extra)) { if (v) u.set(k, v); else u.delete(k); } return `/trafego?${u}`; };
+  const nameCell = (r) => {
+    const tg = r.status ? `<span class="tog ${r.status === "ACTIVE" ? "on" : ""}" title="${esc(r.status)}"></span>` : "";
+    const nm = next && r.id !== "?" && r.id !== "sem" ? `<a data-nav href="${keep({ nivel: next, pai: r.id, q: "" })}">${esc(r.name)}</a>` : esc(r.name);
+    return `<td class="nm"><div class="name">${nivel === "anuncios" && r.thumb ? `<img src="${esc(r.thumb)}" alt="" loading="lazy">` : ""}${tg}<div>${nm}${r.tired ? " " + badge("cansando", "warn") : ""}</div></div></td>`;
+  };
+  const total = rows.reduce((t, r) => { for (const x of ["spend", "imp", "clicks", "lpv", "ic", "sales", "allsales", "pend", "refused", "gross", "net", "pendv", "profit"]) t[x] += r[x] || 0; t.budget += r.budget || 0; return t; },
+    { spend: 0, imp: 0, clicks: 0, lpv: 0, ic: 0, sales: 0, allsales: 0, pend: 0, refused: 0, gross: 0, net: 0, pendv: 0, profit: 0, budget: 0 });
+  if (!rows.some((r) => r.budget != null)) total.budget = null;
+  const label = { contas: "conta", campanhas: "campanha", conjuntos: "conjunto", anuncios: "anúncio" }[nivel];
 
-  const qs = new URLSearchParams(url.search); qs.set("ativos", onlyOn ? "0" : "1");
+  const sel = (name, opts, cur) => `<select class="sel" name="${name}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(cur) === String(v) ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+  const hidden = ["nivel", "p", "de", "ate", "o", "pai"].map((k) => sp.get(k) ? `<input type="hidden" name="${k}" value="${esc(sp.get(k))}">` : "").join("");
+  const filters = `<form data-auto action="/trafego" class="filters">${hidden}
+    <label>Nome<input class="sel" name="q" value="${esc(sp.get("q") || "")}" placeholder="Filtrar por nome"></label>
+    <label>Status${sel("status", [["", "Qualquer"], ["ativos", "Ativos"], ["pausados", "Pausados"]], st)}</label>
+    <label>Conta de anúncio${sel("conta", [["", "Qualquer"], ...accounts.map((a) => [a.id, a.name])], conta)}</label>
+    <label>Produto${sel("produto", [["", "Qualquer"], ...prodRows.results.map((r) => [r.name, r.name])], produto)}</label></form>`;
+  const syncAt = sync?.at ? Math.round((Date.now() - Date.parse(sync.at)) / 60000) : null;
+  const parentName = pai ? (ents.get(pai)?.name || accName.get(pai) || utmName(ads.find((a) => [a.campaign_id, a.adset_id, a.account_id].includes(pai))?.[nivel === "conjuntos" ? "u_c" : "u_s"]) || pai) : null;
+
   const body = `${topbar(url, "Tráfego", period, offers)}
-  <div class="tabs2"><a class="chip ${onlyOn ? "on" : ""}" data-nav href="/trafego?${qs}">Só ligados</a>${tired.size ? badge(`${tired.size} anúncio(s) cansando: CTR caiu mais de 30%`, "warn") : ""}</div>
-  ${camps.size ? `<div class="scroll"><table class="tbl"><thead>${head}</thead><tbody>${rows}<tr class="sum"><td>Total</td>${cells(total, oid ? offers.find((x) => x.id === oid) : null, null, !oid, totalProfit)}</tr></tbody></table></div>`
-    : `<div class="card empty">Nenhum gasto ou venda com anúncio neste período.</div>`}
-  <p class="mut" style="font-size:13px">Veredito: compara o custo por venda com o ponto de equilíbrio da oferta (quanto sobra de cada venda principal contando bump, upsell, taxas, imposto e reembolso). Cadastre custo e imposto em Ofertas para ele ficar preciso.</p>`;
+  <div class="tabs3">${LEVELS.map(([k, l]) => `<a data-nav class="${nivel === k ? "on" : ""}" href="${keep({ nivel: k, pai: k === nivel ? pai : "" })}">${l}</a>`).join("")}</div>
+  <div class="gridbar"><button class="btn ghost sm" type="button" data-cols title="Escolher colunas">${icon("config", 16)} Colunas</button>
+    ${untracked?.n ? badge(`${untracked.n} venda(s) sem origem`, "warn") : badge("Todas as vendas trackeadas", "good")}
+    ${tired.size ? badge(`${tired.size} anúncio(s) cansando`, "warn") : ""}
+    ${parentName ? `<span class="badge">Dentro de: ${esc(parentName)} <a data-nav href="${keep({ pai: "" })}" style="margin-left:6px">✕</a></span>` : ""}
+    <span class="mut" style="margin-left:auto;font-size:13px">${syncAt == null ? "Meta ainda não puxado" : syncAt < 2 ? "Atualizado agora mesmo" : `Atualizado há ${syncAt} min`}</span></div>
+  ${filters}
+  <div class="scroll"><table class="tbl lf-grid"><thead><tr><th class="nm" data-sort="name">${label[0].toUpperCase() + label.slice(1)}</th>${COLS.map(([k, l]) => `<th data-c="${k}" data-sort="${k}">${l.split(" (")[0]}</th>`).join("")}</tr></thead>
+  <tbody>${rows.map((r) => `<tr>${nameCell(r)}${cell(r)}</tr>`).join("") || `<tr><td class="nm empty" colspan="${COLS.length + 1}">Nada neste período.</td></tr>`}</tbody>
+  <tfoot><tr class="sum"><td class="nm">${rows.length} ${label}${rows.length === 1 ? "" : label === "conta" ? "s" : "s"}</td>${cell({ ...total, campaign_id: oid ? [...(campMap.get(oid) || [])][0] : null }, true)}</tr></tfoot></table></div>
+  <dialog id="colsdlg" class="card"><h3>Personalize as colunas <button class="btn ghost sm" type="button" data-close>✕</button></h3>
+    <div class="colslist">${COLS.map(([k, l, d]) => `<label><input type="checkbox" value="${k}" data-def="${d}"> ${esc(l)}</label>`).join("")}</div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn ghost sm" type="button" data-reset>Padrão</button><button class="btn sm" type="button" data-close>Salvar</button></div></dialog>
+  ${accounts.length <= 1 ? `<p class="mut" style="font-size:13px">Gasto, orçamento, IC, CPC e CTR vêm do Meta. Hoje o Letalfy só lê a conta "${esc(accounts[0]?.name || "—")}"; as campanhas das outras contas aparecem só com nome, vendas e faturamento (pelas UTMs) até as contas serem liberadas para o usuário do sistema.</p>` : ""}`;
   return page(req, { title: "Tráfego", active: "trafego", body, url });
 }
 

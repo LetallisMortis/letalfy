@@ -116,18 +116,31 @@ export async function breakdowns(env, range, f) {
 /** Números por anúncio (gasto do Meta + vendas atribuídas). */
 export async function adRows(env, range, f) {
   const { results } = await env.DB.prepare(`
-    WITH s AS (SELECT ad_id, MAX(adset_id) adset_id, MAX(campaign_id) campaign_id, SUM(spend_cents) spend, SUM(impressions) imp, SUM(link_clicks) clicks, SUM(lpv) lpv, SUM(ic) ic
+    WITH s AS (SELECT ad_id, MAX(account_id) account_id, MAX(adset_id) adset_id, MAX(campaign_id) campaign_id, SUM(spend_cents) spend, SUM(impressions) imp, SUM(link_clicks) clicks, SUM(lpv) lpv, SUM(ic) ic
                FROM meta_insights WHERE ${f.spend} AND date BETWEEN ?1 AND ?2 GROUP BY ad_id),
-         v AS (SELECT ad_id, SUM(status='approved' AND kind='main') sales, SUM(status='approved') allsales, SUM(status='pending') pend,
-                 SUM(CASE WHEN status='approved' THEN gross_cents ELSE 0 END) gross, SUM(CASE WHEN status='approved' THEN net_cents ELSE 0 END) net
+         v AS (SELECT ad_id, MAX(adset_id) adset_id, MAX(campaign_id) campaign_id, MAX(utm_campaign) u_c, MAX(utm_medium) u_s, MAX(utm_content) u_a,
+                 SUM(status='approved' AND kind='main') sales, SUM(status='approved') allsales, SUM(status='pending') pend, SUM(status='refused') refused,
+                 SUM(CASE WHEN status='approved' THEN gross_cents ELSE 0 END) gross, SUM(CASE WHEN status='approved' THEN net_cents ELSE 0 END) net,
+                 SUM(CASE WHEN status='pending' THEN gross_cents ELSE 0 END) pendv
                FROM orders WHERE ad_id IS NOT NULL AND is_test=0 AND ${f.orders} AND ${LOCAL_DATE} BETWEEN ?1 AND ?2 GROUP BY ad_id),
          ids AS (SELECT ad_id FROM s UNION SELECT ad_id FROM v)
-    SELECT ids.ad_id, COALESCE(s.adset_id, e.adset_id) adset_id, COALESCE(s.campaign_id, e.campaign_id) campaign_id,
+    SELECT ids.ad_id, COALESCE(s.adset_id, e.adset_id, v.adset_id) adset_id, COALESCE(s.campaign_id, e.campaign_id, v.campaign_id) campaign_id,
+      COALESCE(s.account_id, e.account_id) account_id,
       COALESCE(s.spend,0) spend, COALESCE(s.imp,0) imp, COALESCE(s.clicks,0) clicks, COALESCE(s.lpv,0) lpv, COALESCE(s.ic,0) ic,
-      COALESCE(v.sales,0) sales, COALESCE(v.allsales,0) allsales, COALESCE(v.pend,0) pend, COALESCE(v.gross,0) gross, COALESCE(v.net,0) net,
+      COALESCE(v.sales,0) sales, COALESCE(v.allsales,0) allsales, COALESCE(v.pend,0) pend, COALESCE(v.refused,0) refused,
+      COALESCE(v.gross,0) gross, COALESCE(v.net,0) net, COALESCE(v.pendv,0) pendv, v.u_c, v.u_s, v.u_a,
       e.name, e.effective_status status, e.thumb, e.creative_id
     FROM ids LEFT JOIN s ON s.ad_id=ids.ad_id LEFT JOIN v ON v.ad_id=ids.ad_id LEFT JOIN meta_entities e ON e.id=ids.ad_id`).bind(range.from, range.to).all();
   return results;
+}
+
+/** Última mudança de orçamento ou status de cada campanha/conjunto (para a coluna "Últ. atualização"). */
+export async function lastChanges(env) {
+  const { results } = await env.DB.prepare(`
+    SELECT entity_id, at, daily_budget_cents b, status, LAG(daily_budget_cents) OVER w pb, LAG(status) OVER w ps,
+      ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY at DESC) rn
+    FROM budget_history WINDOW w AS (PARTITION BY entity_id ORDER BY at)`).all();
+  return new Map(results.filter((r) => r.rn === 1 && (r.pb != null || r.ps != null)).map((r) => [r.entity_id, r]));
 }
 
 export async function entities(env) {
