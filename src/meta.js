@@ -11,24 +11,24 @@ function act(actions, types) {
   return Math.round(best);
 }
 
-async function gget(env, path, params = {}) {
+async function gget(env, path, params = {}, token = env.META_TOKEN) {
   if (env.META_MOCK === "1") return mockGraph(path, params);
   const u = new URL(path.startsWith("http") ? path : G + path);
   for (const [k, v] of Object.entries(params)) u.searchParams.set(k, typeof v === "string" ? v : JSON.stringify(v));
-  if (!path.startsWith("http")) u.searchParams.set("access_token", env.META_TOKEN);
+  if (!path.startsWith("http")) u.searchParams.set("access_token", token);
   const res = await fetch(u, { headers: { accept: "application/json" } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.error) throw new Error(`Meta ${res.status}: ${data.error?.message || "erro"}`.slice(0, 300));
   return data;
 }
 
-async function gall(env, path, params) {
+async function gall(env, path, params, token) {
   const out = [];
-  let page = await gget(env, path, params);
+  let page = await gget(env, path, params, token);
   for (let i = 0; i < 50; i++) {
     out.push(...(page.data || []));
     if (!page.paging?.next) break;
-    page = await gget(env, page.paging.next);
+    page = await gget(env, page.paging.next, {}, token);
   }
   return out;
 }
@@ -42,7 +42,15 @@ export async function syncMeta(env, { days = 3 } = {}) {
   if (!env.META_TOKEN && env.META_MOCK !== "1") { await setHealth(env, "meta_sync", false, "META_TOKEN não cadastrado"); return { skipped: true }; }
   try {
     const wanted = (await env.DB.prepare("SELECT value FROM settings WHERE key='meta_accounts'").first())?.value;
-    let accounts = await gall(env, "/me/adaccounts", { fields: "account_id,name,currency,account_status", limit: "200" });
+    // META_TOKEN pode ter vários tokens separados por vírgula (um por BM)
+    const tokens = String(env.META_TOKEN || "mock").split(",").map((t) => t.trim()).filter(Boolean);
+    let accounts = [];
+    const seenAcc = new Set();
+    for (const tk of tokens) {
+      for (const a of await gall(env, "/me/adaccounts", { fields: "account_id,name,currency,account_status", limit: "200" }, tk)) {
+        if (!seenAcc.has(a.account_id)) { seenAcc.add(a.account_id); accounts.push({ ...a, token: tk }); }
+      }
+    }
     if (wanted) { const set = new Set(wanted.split(",").map((s) => s.trim().replace(/^act_/, ""))); accounts = accounts.filter((a) => set.has(String(a.account_id))); }
     const any = await env.DB.prepare("SELECT 1 FROM meta_insights LIMIT 1").first();
     const span = any ? days : 30;
@@ -57,7 +65,7 @@ export async function syncMeta(env, { days = 3 } = {}) {
       const ins = await gall(env, `/${id}/insights`, {
         level: "ad", time_increment: "1", time_range: { since, until }, limit: "500",
         fields: "ad_id,adset_id,campaign_id,spend,impressions,inline_link_clicks,actions",
-      });
+      }, acc.token);
       const stmts = ins.map((r) => env.DB.prepare(
         `INSERT INTO meta_insights (date, ad_id, account_id, campaign_id, adset_id, spend_cents, spend_raw, currency, impressions, link_clicks, lpv, ic, purchases, updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
@@ -72,9 +80,9 @@ export async function syncMeta(env, { days = 3 } = {}) {
       rows += ins.length;
 
       // Nomes, status, orçamento e miniatura
-      const camps = await gall(env, `/${id}/campaigns`, { fields: "id,name,status,effective_status,daily_budget", limit: "500" });
-      const sets = await gall(env, `/${id}/adsets`, { fields: "id,name,campaign_id,status,effective_status,daily_budget", limit: "500" });
-      const ads = await gall(env, `/${id}/ads`, { fields: "id,name,adset_id,campaign_id,status,effective_status,creative{id,thumbnail_url}", limit: "500" });
+      const camps = await gall(env, `/${id}/campaigns`, { fields: "id,name,status,effective_status,daily_budget", limit: "500" }, acc.token);
+      const sets = await gall(env, `/${id}/adsets`, { fields: "id,name,campaign_id,status,effective_status,daily_budget", limit: "500" }, acc.token);
+      const ads = await gall(env, `/${id}/ads`, { fields: "id,name,adset_id,campaign_id,status,effective_status,creative{id,thumbnail_url}", limit: "500" }, acc.token);
       const up = (e, level) => env.DB.prepare(
         `INSERT INTO meta_entities (id, level, account_id, campaign_id, adset_id, name, status, effective_status, daily_budget_cents, thumb, creative_id, updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
@@ -86,6 +94,23 @@ export async function syncMeta(env, { days = 3 } = {}) {
       );
       const ent = [...camps.map((e) => up(e, "campaign")), ...sets.map((e) => up(e, "adset")), ...ads.map((e) => up(e, "ad"))];
       for (let i = 0; i < ent.length; i += 50) await env.DB.batch(ent.slice(i, i + 50));
+
+      // Histórico de orçamento: grava só quando muda (orçamento ou status)
+      const last = await env.DB.prepare(
+        `SELECT b.entity_id, b.daily_budget_cents, b.status FROM budget_history b
+         JOIN (SELECT entity_id, MAX(at) at FROM budget_history GROUP BY entity_id) m ON m.entity_id=b.entity_id AND m.at=b.at`,
+      ).all();
+      const prev = new Map(last.results.map((r) => [r.entity_id, r]));
+      const now = nowIso();
+      const hist = [...camps.map((e) => [e, "campaign"]), ...sets.map((e) => [e, "adset"])]
+        .filter(([e]) => {
+          const b = e.daily_budget != null ? Math.round(toBrl(Number(e.daily_budget))) : null;
+          const p = prev.get(e.id);
+          return !p || p.daily_budget_cents !== b || p.status !== e.effective_status;
+        })
+        .map(([e, level]) => env.DB.prepare("INSERT OR IGNORE INTO budget_history (entity_id, level, at, daily_budget_cents, status) VALUES (?,?,?,?,?)")
+          .bind(e.id, level, now, e.daily_budget != null ? Math.round(toBrl(Number(e.daily_budget))) : null, e.effective_status));
+      for (let i = 0; i < hist.length; i += 50) await env.DB.batch(hist.slice(i, i + 50));
     }
     await setHealth(env, "meta_sync", true, `${accounts.length} conta(s), ${rows} linhas, ${since}→${until}`);
     return { accounts: accounts.length, rows };

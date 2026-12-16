@@ -29,5 +29,8 @@ check "upsell herda origem pelo e-mail" "$(post '{"orderId":"bm_up1","platform":
 check "webhook com chave errada dá 404" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$B/api/orders?k=nope" -d '{}')" 404
 check "cron" "$(curl -s -o /dev/null -w '%{http_code}' "$B/__scheduled?cron=*/15+*+*+*+*")" 200
 sleep 2
-check "página de status" "$(curl -s -b $CK $B/)" "Cobre-leito"
+check "aba Ofertas" "$(curl -s -b $CK $B/ofertas)" "Cobre-leito"
+check "aba Geral" "$(curl -s -b $CK "$B/?p=7d")" "Lucro líquido"
+for a in trafego criativos financeiro tracking testes config; do check "aba $a" "$(curl -s -o /dev/null -w '%{http_code}' -b $CK $B/$a)" 200; done
+check "troca parcial" "$(curl -s -b $CK -H 'x-partial: 1' $B/trafego | head -1)" "Tráfego · Letalfy"
 rm -f "$CK"

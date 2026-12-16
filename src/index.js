@@ -3,7 +3,10 @@ import { handleOrderWebhook } from "./orders.js";
 import { handleEvent } from "./events.js";
 import { syncMeta, syncFx, purge } from "./meta.js";
 import { TRACKER_JS } from "./tracker.js";
-import { statusPage, saveOffer, deleteOffer } from "./status.js";
+import { saveOffer, deleteOffer, saveExpense, deleteExpense, saveConfig, toggleTheme, sameOrigin } from "./actions.js";
+import * as P from "./pages.js";
+
+const PAGES = { "/": P.geral, "/ofertas": P.ofertasPage, "/trafego": P.trafego, "/criativos": P.criativos, "/financeiro": P.financeiro, "/tracking": P.tracking, "/testes": P.testes, "/config": P.config };
 
 const COOKIE = "lf_s";
 
@@ -35,13 +38,26 @@ export default {
 
     // Daqui para baixo, só com o cookie. Sem ele: 404.
     if (!(await isAuthed(req, env))) return notFound();
-    if (path === "/" && req.method === "GET") return statusPage(env);
-    if (path === "/ofertas" && req.method === "POST") return saveOffer(req, env);
-    if (path === "/ofertas/apagar" && req.method === "POST") return deleteOffer(req, env);
-    if (path === "/api/sync" && req.method === "POST") {
-      await syncFx(env);
-      const days = Math.min(90, Math.max(1, Number(url.searchParams.get("dias")) || 3));
-      return json(await syncMeta(env, { days }));
+    if (req.method === "GET" && PAGES[path]) return PAGES[path](req, env, url);
+    if (req.method === "POST") {
+      if (path === "/ofertas") return saveOffer(req, env);
+      if (path === "/ofertas/apagar") return deleteOffer(req, env);
+      if (path === "/despesas") return saveExpense(req, env);
+      if (path === "/despesas/apagar") return deleteExpense(req, env);
+      if (path === "/config") return saveConfig(req, env);
+      if (path === "/tema") return toggleTheme(req);
+      if (path === "/sair") return new Response(null, { status: 303, headers: { location: "/entrar", "set-cookie": `${COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax` } });
+      if (path === "/api/sync") {
+        if (!sameOrigin(req)) return new Response("Forbidden", { status: 403 });
+        await syncFx(env);
+        const days = Math.min(90, Math.max(1, Number(url.searchParams.get("dias")) || 3));
+        const r = await syncMeta(env, { days });
+        const ref = req.headers.get("referer");
+        if (ref && (req.headers.get("content-type") || "").includes("form")) {
+          try { const u = new URL(ref); if (u.origin === url.origin) return new Response(null, { status: 303, headers: { location: u.pathname + u.search } }); } catch {}
+        }
+        return json(r);
+      }
     }
     return notFound();
   },
